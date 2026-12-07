@@ -139,16 +139,22 @@ def test_voice():
         require(app.parse_event({**event, "message": {**event["message"], "sender": "5511888888888"}})[0] == 204,
                 "Áudio de remetente não autorizado")
         app.process_voice(number, job["audio_id"])
-        command.assert_called_once_with(number, "Qual a temperatura?")
+        command.assert_called_once_with(number, "Qual a temperatura?", spoken=True)
         reply.assert_called_once_with(number, "A temperatura é 24 graus.", spoken=True)
         app.send_voice_or_text({"number": number, "text": "A temperatura é 24 graus.", "origem": "resposta"})
         require(send.call_args.args[0].endswith("/send/media"), "Resposta por áudio")
         require(send.call_args.args[1]["file"] == "data:audio/mpeg;base64,SUQzLXRlc3Q=", "MP3 no corpo do envio")
         require(b'filename="pedido.ogg"' in post.call_args_list[1].args[1], "Upload do áudio por multipart")
+        payload = json.loads(post.call_args_list[2].args[1])
+        require(payload["language_code"] == "pt" and payload["text"].startswith("[Brazilian Portuguese accent] "),
+                "Idioma e sotaque da resposta falada")
         with patch.object(voice, "synthesize", side_effect=OSError), patch.object(app, "send_text") as fallback:
             app.send_voice_or_text({"number": number, "text": "Resposta", "origem": "resposta"})
             fallback.assert_called_once_with(number, "Resposta", "resposta")
-    print("OK: áudio autorizado, download, Whisper, resposta em áudio e fallback em texto")
+    with patch.object(app, "read_sensor", return_value={"sensor": "temperatura", "valor": 24.5}):
+        require(app.handle_command(number, "/temperatura", spoken=True)
+                == "A temperatura simulada agora é de 24,5 graus Celsius.", "Temperatura adequada à fala")
+    print("OK: áudio autorizado, download, Whisper, português brasileiro, frase de sensor e fallback em texto")
 
 
 def test_mqtt():

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import urllib.request
 from uuid import uuid4
 
@@ -72,6 +73,15 @@ def transcribe(audio, mime, key, model):
 
 def synthesize(text, key, voice_id, model):
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
-    body = json.dumps({"text": text, "model_id": model}, ensure_ascii=False).encode()
+    text = text.replace("°C", " graus Celsius").replace("%", " por cento").replace("**", "").replace("`", "")
+    text = re.sub(r"(?<=\d)\.(?=\d)", ",", text)
+    text = re.sub(r"\s+(?=[.,;!?])", "", text)
+    text = re.sub(r" {2,}", " ", text)
+    if model in {"eleven_v3", "eleven_v4", "eleven_v4_turbo"}:
+        text = "[Brazilian Portuguese accent] " + text
+    payload = {"text": text, "model_id": model}
+    if model != "eleven_multilingual_v2":
+        payload["language_code"] = "pt"
+    body = json.dumps(payload, ensure_ascii=False).encode()
     return post(url, body, {"Content-Type": "application/json", "Accept": "audio/mpeg", "xi-api-key": key},
                 MAX_AUDIO_BYTES)

@@ -30,7 +30,7 @@ WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL") or "whisper-large-v3-turbo"
 VOICE_ENABLED = os.getenv("WHATSAPP_VOICE_ENABLED", "").lower() == "true"
 ELEVEN_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 ELEVEN_VOICE = os.getenv("ELEVENLABS_VOICE_ID", "")
-ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL") or "eleven_flash_v2_5"
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL") or "eleven_v4"
 UAZ_URL = os.getenv("UAZAPI_URL", "").rstrip("/")
 TOKEN = os.getenv("UAZAPI_TOKEN", "")
 LIVE = os.getenv("WHATSAPP_ENABLED", "false").lower() == "true"
@@ -644,13 +644,15 @@ def tool_result(number, name, args):
     return {"erro": "Ferramenta ou argumentos fora da lista autorizada."}
 
 
-def generate_with_groq(number, text):
+def generate_with_groq(number, text, *, spoken=False):
     messages = [
         {"role": "system", "content": (
             "Este é um laboratório de IoT. Responda em português e seja breve. Consulte as ferramentas "
             "para qualquer valor ou estado. Identifique medições simuladas. Controle somente quando "
             "o usuário pedir explicitamente e não invente confirmação, cenários ou automações futuras. "
             "Ao resumir o histórico, informe a cobertura real em minutos e a quantidade de amostras."
+            + (" Para a resposta falada use português brasileiro, frases completas e unidades por extenso."
+               if spoken else "")
         )},
         {"role": "user", "content": text},
     ]
@@ -675,6 +677,8 @@ def generate_with_groq(number, text):
         LOG.info("Remetente=%s ferramenta=%s resultado=%s", number[-4:], name, result)
         if name in {"controlar_dispositivo", "definir_alerta", "ativar_modo"}:
             return format_result(result)
+        if spoken and name == "ler_sensor":
+            return spoken_sensor(result)
         messages.extend([
             {"role": "assistant", "content": message.get("content"), "tool_calls": calls},
             {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)},
@@ -697,7 +701,19 @@ def format_result(result):
     return f"{result['sensor'].capitalize()}: {result['valor']:g} {result['unidade']} ({result['origem']})."
 
 
-def handle_command(number, text):
+def spoken_sensor(result):
+    if "erro" in result:
+        return result["erro"]
+    value = f"{result['valor']:g}".replace(".", ",")
+    templates = {
+        "temperatura": "A temperatura simulada agora é de {value} graus Celsius.",
+        "umidade": "A umidade simulada agora é de {value} por cento.",
+        "luminosidade": "A luminosidade medida pelo celular agora é de {value} lux.",
+    }
+    return templates[result["sensor"]].format(value=value)
+
+
+def handle_command(number, text, *, spoken=False):
     command = text.strip().casefold()
     if command == "sim":
         pending = PENDING.pop(number, None)
@@ -727,10 +743,11 @@ def handle_command(number, text):
         return format_result(configure_alert(number, sensor, int(direct_alert[2])))
     direct_sensor = {"/temperatura": "temperatura", "/umidade": "umidade", "/luz": "luminosidade"}
     if command in direct_sensor:
-        return format_result(read_sensor(direct_sensor[command]))
+        result = read_sensor(direct_sensor[command])
+        return spoken_sensor(result) if spoken else format_result(result)
     if KEY:
         try:
-            reply = generate_with_groq(number, text)
+            reply = generate_with_groq(number, text, spoken=spoken)
             if reply:
                 return reply
         except urllib.error.HTTPError as error:
@@ -758,7 +775,7 @@ def process_voice(number, audio_id):
     if re.fullmatch(r"(sim|não)[.!?]*", transcript, flags=re.IGNORECASE):
         transcript = transcript.rstrip(".!?")
     LOG.info("Remetente=%s áudio transcrito, caracteres=%s", number[-4:], len(transcript))
-    answer(number, handle_command(number, transcript), spoken=True)
+    answer(number, handle_command(number, transcript, spoken=True), spoken=True)
 
 
 def run_commands():
