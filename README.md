@@ -6,6 +6,8 @@ Um Galaxy A53 envia a luminosidade real ao Home Assistant. Um simulador publica 
 
 A aba **Dispositivos e modos** reúne arandelas, ar-condicionado, ventilador, bomba d’água e umidificador simulados. O **Modo Dormir** aplica regras de contexto e reage à umidade. A demonstração pode ser executada pelo painel ou pelo WhatsApp, conforme o [guia do modo](home-assistant/unidade3/README.md#controlar-dispositivos-e-demonstrar-o-modo-dormir).
 
+O recurso de voz recebe áudios pelo WhatsApp, transcreve com Whisper na Groq e gera uma resposta falada com a ElevenLabs. A [configuração de voz](home-assistant/unidade3/README.md#conversar-por-voz-no-whatsapp) usa a mesma lista de remetentes do bot.
+
 ## Entrega
 
 | Material | Arquivo |
@@ -33,7 +35,7 @@ A aba **Dispositivos e modos** reúne arandelas, ar-condicionado, ventilador, bo
 | --- | --- |
 | Home Assistant e broker | [Compose](home-assistant/compose.yaml), [Mosquitto](home-assistant/mosquitto.conf) |
 | Bot, agente e acesso do Samsung pela rede local | [Compose da Unidade III](home-assistant/compose.unidade3.yaml), [Compose da rede local](home-assistant/compose.lan.yaml) |
-| Simulador, cliente MQTT, bot Uazapi e ferramentas Groq | [app.py](home-assistant/unidade3/app.py) |
+| Simulador, cliente MQTT, bot Uazapi e ferramentas Groq | [app.py](home-assistant/unidade3/app.py), [integração de voz](home-assistant/unidade3/voice.py) |
 | Entidades auxiliares, automações, limites de alerta e painel | [Pacote do Home Assistant](home-assistant/unidade3/ha-package.yaml), [Dashboard](home-assistant/unidade3/dashboard.yaml) |
 | Credenciais e webhook | [Exemplo de configuração](home-assistant/unidade3/.env.example), [Cadastro local](home-assistant/unidade3/configurar-contas.ps1), [Registro do webhook](home-assistant/unidade3/registrar-webhook.ps1) |
 | Testes | [smoke_test.py](home-assistant/unidade3/smoke_test.py) |
@@ -44,4 +46,4 @@ A aba **Dispositivos e modos** reúne arandelas, ar-condicionado, ventilador, bo
 - **Luminosidade.** O limite ajustável e a lógica do alerta estão implementados. A apresentação registra separadamente a medição real e o teste de campo do alerta.
 - **Arandelas.** O atuador simulado está disponível. O modo físico NEO Avant depende do pareamento, da seleção da entidade no HA e do teste de retorno de estado. O guia descreve essa etapa.
 
-O Galaxy A53 usa o aplicativo oficial Home Assistant Companion. O vínculo do aparelho e as credenciais de cada instalação são configurados localmente. Os arquivos `.env` e `.env.groq` ficam fora do Git. O uso de ferramentas de IA no desenvolvimento e na preparação do material está descrito no guia e na apresentação.
+O Galaxy A53 usa o aplicativo oficial Home Assistant Companion. O vínculo do aparelho e as credenciais de cada instalação são configurados localmente. Os arquivos `.env`, `.env.groq` e `.env.elevenlabs` ficam fora do Git. O uso de ferramentas de IA no desenvolvimento e na preparação do material está descrito no guia e na apresentação.

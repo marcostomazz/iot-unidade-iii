@@ -1,4 +1,5 @@
-param([switch] $CriarInstancia, [switch] $ParearInstancia, [switch] $ConfigurarGroq)
+param([switch] $CriarInstancia, [switch] $ParearInstancia, [switch] $ConfigurarGroq,
+      [switch] $ConfigurarElevenLabs)
 
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $PSScriptRoot '.env'
@@ -12,6 +13,20 @@ function Read-LocalSecret([string] $Prompt) {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
         $secureValue.Dispose()
     }
+}
+
+if ($ConfigurarElevenLabs) {
+    $elevenPath = Join-Path $PSScriptRoot '.env.elevenlabs'
+    if (Test-Path -LiteralPath $elevenPath) { throw 'Já existe um .env.elevenlabs. Edite o arquivo para atualizar a configuração.' }
+    $voiceId = (Read-Host 'Voice ID da ElevenLabs').Trim()
+    if ($voiceId -notmatch '^[a-zA-Z0-9]+$') { throw 'Informe apenas o Voice ID.' }
+    $elevenKey = Read-LocalSecret 'Chave da API ElevenLabs (entrada oculta)'
+    if ($elevenKey -notmatch '^[a-zA-Z0-9_-]+$') { throw 'Informe apenas o valor da chave.' }
+    @("ELEVENLABS_API_KEY=$elevenKey", "ELEVENLABS_VOICE_ID=$voiceId", 'WHATSAPP_VOICE_ENABLED=true') |
+        Set-Content -LiteralPath $elevenPath -Encoding utf8NoBOM
+    Remove-Variable elevenKey
+    Write-Host 'Configuração de voz salva localmente. Recrie apenas o serviço unidade3 para ativar.'
+    return
 }
 
 if ($ConfigurarGroq) {

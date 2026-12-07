@@ -44,6 +44,17 @@ Se a Uazapi entregar um identificador `@lid` sem o número alternativo do remete
 
 Com o WhatsApp ativo, o bot também verifica as mensagens recentes das conversas dos números autorizados. Um webhook autenticado com metadados incompletos antecipa essa verificação. O filtro de horário evita executar mensagens antigas ao iniciar o serviço, e a mesma deduplicação vale para o webhook e a consulta à Uazapi.
 
+## Conversar por voz no WhatsApp
+
+Uma mensagem de áudio de um número autorizado é baixada pela Uazapi. A Groq transcreve a fala em português com `whisper-large-v3-turbo`, e o agente usa a transcrição para chamar as mesmas ferramentas dos comandos escritos. A ElevenLabs sintetiza a resposta e a Uazapi a entrega como áudio reproduzível na conversa. Mensagens escritas e alertas continuam em texto. Se a síntese ou o envio por áudio falhar, o bot tenta entregar a resposta escrita. A confirmação da bomba e das arandelas físicas continua valendo.
+
+1. Na ElevenLabs, selecione uma voz que você possa usar em português, copie o **Voice ID** e crie uma chave com permissão **Text to Speech**. A Groq usa a chave já cadastrada no projeto.
+2. Na raiz do projeto, execute `& ./home-assistant/unidade3/configurar-contas.ps1 -ConfigurarElevenLabs`. Informe o Voice ID e cole a chave na entrada oculta. O arquivo `.env.elevenlabs` fica local.
+3. Execute `docker compose -f home-assistant/compose.yaml -f home-assistant/compose.unidade3.yaml up -d --no-deps --force-recreate unidade3`.
+4. Do WhatsApp autorizado, grave “Qual é a luminosidade agora?”. Depois grave “Ative o Modo Dormir” e confira o estado no painel. Prefira uma solicitação por áudio. O bot aceita arquivos de até 5 MiB e mantém o áudio em memória durante o processamento.
+
+Para testar a transcrição com respostas em texto antes de cadastrar a ElevenLabs, defina `WHATSAPP_VOICE_ENABLED=true` no `.env` da Unidade III e recrie o serviço. A voz sintetizada é gerada por `eleven_flash_v2_5`. Consulte os contratos e as cotas nas documentações. [Groq](https://console.groq.com/docs/speech-to-text) · [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) · [Uazapi](https://www.postman.com/augustofcs/uazapi-v2/request/enerb9a/enviar-media)
+
 ## Controlar dispositivos e demonstrar o Modo Dormir
 
 Na aba [Dispositivos e modos](http://127.0.0.1:8123/unidade-iii/dispositivos), controle as arandelas, o ar-condicionado, o ventilador, a bomba d’água e o umidificador simulados. Cada acionamento dura até cinco minutos. O botão que liga a bomba pede confirmação no painel. No WhatsApp, envie `/ligar bomba` e responda `SIM` em até 60 segundos. Para cancelar, responda `NÃO` ou peça `/desligar bomba`.
@@ -61,7 +72,7 @@ As regras do modo são executadas pelo Home Assistant e atuam sobre os dispositi
 
 - **NEO Avant.** A fabricante confirma compatibilidade da linha com Tuya Smart e Smart Life. Verifique se o interruptor é Wi-Fi ou se depende de um hub Zigbee. Se puder acessá-lo em uma conta Tuya Smart ou Smart Life, conecte a conta ao Home Assistant pela integração **Tuya** e confirme liga, desliga e retorno do estado no painel. A compatibilidade do modelo e a migração a partir do app NEO precisam de teste. Caso seja necessário parear novamente, combine com quem usa as luzes antes.
 - **Arandelas físicas.** Depois do teste da entidade real, copie seu ID `switch.*` ou `light.*` para **Entidade física das arandelas**. Altere `ACTUATOR_MODE=physical` no `.env`, recrie o serviço e habilite **autorizar controle das arandelas físicas** no painel. O comando por WhatsApp pede **SIM** em até 60 segundos e confirma o estado reportado pelo HA. O acionamento do agente tem limite de cinco minutos.
-- **Galaxy A53.** Na rede Wi-Fi de confiança, configure `$env:HA_LAN_IP='IP-WI-FI-DO-PC'` no PowerShell e execute `docker compose @compose -f home-assistant/compose.lan.yaml up -d --no-deps homeassistant`. No celular, use `http://IP-WI-FI-DO-PC:8123` como endereço interno do Home Assistant Companion. No app Android, ative **Light/Luminosidade** em **Gerenciar sensores**. No HA, copie o ID da entidade para **Entidade de luminosidade do celular**. O painel mostra a leitura em lux e o comando `/luz` consulta a leitura. Ao reconfigurar a pilha inteira, use também o arquivo Compose da LAN para manter o acesso pelo celular.
+- **Galaxy A53.** Com o PC e o celular na mesma rede doméstica, execute `& ./home-assistant/unidade3/ativar-rede-local.ps1`. Se houver mais de uma interface com gateway, passe `-Ip` seguido do IPv4 da rede doméstica mostrado por `ipconfig`. Use o endereço informado como URL interna no Home Assistant Companion. No app Android, ative **Light/Luminosidade** em **Gerenciar sensores**. No HA, copie o ID da entidade para **Entidade de luminosidade do celular**. O painel mostra a leitura em lux e o comando `/luz` consulta a leitura. Ao mudar de rede, rode o script novamente. O WhatsApp usa internet e depende da Uazapi e do bot em execução, inclusive quando o celular está fora da rede do painel.
 
 ## Arquitetura e segurança
 

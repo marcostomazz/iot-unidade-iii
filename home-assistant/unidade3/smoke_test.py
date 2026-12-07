@@ -1,5 +1,6 @@
 """Valida o fluxo MQTT instalado sem acionar interruptor nem WhatsApp reais."""
 
+import base64
 import json
 import os
 import queue
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import paho.mqtt.client as mqtt
 
 import app
+import voice
 
 
 def require(condition, explanation):
@@ -118,6 +120,37 @@ def test_custom_alerts():
     print("OK: configuração dos alertas, limite, destinatário e mensagens")
 
 
+def test_voice():
+    number = "5511999999999"
+    event = {"EventType": "messages", "token": "fake", "message": {
+        "sender": number + "@s.whatsapp.net", "fromMe": False, "isGroup": False,
+        "id": "provider-id", "messageid": "wa-id", "messageType": "AudioMessage", "text": "",
+    }}
+    audio = b"OggS-test"
+    download = json.dumps({"base64Data": base64.b64encode(audio).decode(), "mimetype": "audio/ogg; codecs=opus"})
+    with patch.multiple(app, TOKEN="fake", KEY="fake", LIVE=True, ALLOWED={number}, VOICE_ENABLED=True,
+                        ELEVEN_KEY="fake", ELEVEN_VOICE="abc123"), patch.object(
+        voice, "post", side_effect=[download.encode(), b'{"text":"Qual a temperatura?"}', b"ID3-test"],
+    ) as post, patch.object(app, "handle_command", return_value="A temperatura é 24 graus.") as command, patch.object(
+        app, "answer",
+    ) as reply, patch.object(app, "http_json", return_value={"status": "Pending"}) as send:
+        status, job = app.parse_event(event)
+        require(status == 202 and job["audio_id"] == "provider-id" and job["id"] == "wa-id", "Áudio sem texto")
+        require(app.parse_event({**event, "message": {**event["message"], "sender": "5511888888888"}})[0] == 204,
+                "Áudio de remetente não autorizado")
+        app.process_voice(number, job["audio_id"])
+        command.assert_called_once_with(number, "Qual a temperatura?")
+        reply.assert_called_once_with(number, "A temperatura é 24 graus.", spoken=True)
+        app.send_voice_or_text({"number": number, "text": "A temperatura é 24 graus.", "origem": "resposta"})
+        require(send.call_args.args[0].endswith("/send/media"), "Resposta por áudio")
+        require(send.call_args.args[1]["file"] == "data:audio/mpeg;base64,SUQzLXRlc3Q=", "MP3 no corpo do envio")
+        require(b'filename="pedido.ogg"' in post.call_args_list[1].args[1], "Upload do áudio por multipart")
+        with patch.object(voice, "synthesize", side_effect=OSError), patch.object(app, "send_text") as fallback:
+            app.send_voice_or_text({"number": number, "text": "Resposta", "origem": "resposta"})
+            fallback.assert_called_once_with(number, "Resposta", "resposta")
+    print("OK: áudio autorizado, download, Whisper, resposta em áudio e fallback em texto")
+
+
 def test_mqtt():
     events = queue.Queue()
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
@@ -177,3 +210,4 @@ if __name__ == "__main__":
     test_mqtt()
     test_webhook_and_agent()
     test_custom_alerts()
+    test_voice()

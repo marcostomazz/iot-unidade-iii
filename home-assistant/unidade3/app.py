@@ -1,5 +1,6 @@
 """Unidade III: sensor simulado, ponte WhatsApp e agente com ferramentas."""
 
+import base64
 import hmac
 import json
 import logging
@@ -18,12 +19,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 import paho.mqtt.client as mqtt
+import voice
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOG = logging.getLogger("unidade3")
 DB = os.getenv("IOT_DB", "/dados/unidade3.sqlite")
 KEY = os.getenv("GROQ_API_KEY", "")
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b") or "openai/gpt-oss-120b"
+WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL") or "whisper-large-v3-turbo"
+VOICE_ENABLED = os.getenv("WHATSAPP_VOICE_ENABLED", "").lower() == "true"
+ELEVEN_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+ELEVEN_VOICE = os.getenv("ELEVENLABS_VOICE_ID", "")
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL") or "eleven_flash_v2_5"
 UAZ_URL = os.getenv("UAZAPI_URL", "").rstrip("/")
 TOKEN = os.getenv("UAZAPI_TOKEN", "")
 LIVE = os.getenv("WHATSAPP_ENABLED", "false").lower() == "true"
@@ -77,6 +84,7 @@ PENDING = {}
 MESSAGE_TIMES = defaultdict(deque)
 JOBS = queue.Queue(maxsize=100)
 OUTGOING = queue.Queue(maxsize=100)
+VOICE_OUTGOING = queue.Queue(maxsize=20)
 INBOX_WAKE = threading.Event()
 ACKS = {}
 ACK_CONDITION = threading.Condition()
@@ -293,8 +301,8 @@ def send_text(number, text, source):
     return None
 
 
-def answer(number, text, source="resposta"):
-    publish(BOT_OUT, {"number": number, "text": text, "origem": source})
+def answer(number, text, source="resposta", *, spoken=False):
+    publish(BOT_OUT, {"number": number, "text": text, "origem": source, "spoken": spoken})
 
 
 def parse_event(payload):
@@ -321,11 +329,17 @@ def parse_event(payload):
         number = direct[1] if direct else LID_ALIASES.get(sender)
     text = message.get("text")
     message_id = message.get("messageid") or message.get("id")
-    if not number or not isinstance(text, str) or not isinstance(message_id, str):
+    if number not in ALLOWED or not isinstance(message_id, str) or not 0 < len(message_id) <= 256:
         return 204, None
-    if number not in ALLOWED or not text.strip() or not 0 < len(message_id) <= 256:
+    event = {"number": number, "id": message_id}
+    kinds = {str(message.get(field, "")).casefold() for field in ("messageType", "mediaType", "type")}
+    if kinds.intersection({"audio", "audiomessage", "ptt", "voice", "voicemessage"}):
+        download_id = message.get("id")
+        event["audio_id"] = download_id if isinstance(download_id, str) and 0 < len(download_id) <= 256 else message_id
+        return 202, event
+    if not isinstance(text, str) or not text.strip():
         return 204, None
-    return 202, {"number": number, "text": text.strip()[:500], "id": message_id}
+    return 202, {**event, "text": text.strip()[:500]}
 
 
 def lookup_candidate(payload):
@@ -730,6 +744,23 @@ def handle_command(number, text):
             "Use /desligar com os mesmos dispositivos.")
 
 
+def process_voice(number, audio_id):
+    if not VOICE_ENABLED or not KEY:
+        answer(number, "O atendimento por áudio ainda não está ativo. Pode mandar a pergunta por texto?")
+        return
+    try:
+        audio, mime = voice.download(UAZ_URL, TOKEN, audio_id)
+        transcript = voice.transcribe(audio, mime, KEY, WHISPER_MODEL)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        LOG.warning("Transcrição indisponível: %s HTTP=%s", type(error).__name__, getattr(error, "code", "-"))
+        answer(number, "Não consegui transcrever o áudio. Pode enviar um áudio curto ou escrever a pergunta?")
+        return
+    if re.fullmatch(r"(sim|não)[.!?]*", transcript, flags=re.IGNORECASE):
+        transcript = transcript.rstrip(".!?")
+    LOG.info("Remetente=%s áudio transcrito, caracteres=%s", number[-4:], len(transcript))
+    answer(number, handle_command(number, transcript), spoken=True)
+
+
 def run_commands():
     while True:
         _, job = JOBS.get()
@@ -749,6 +780,9 @@ def run_commands():
                 LOG.info("Limite por minuto aplicado ao remetente=%s", number[-4:])
                 continue
             recent.append(now)
+            if "audio_id" in job:
+                process_voice(number, job["audio_id"])
+                continue
             LOG.info("Remetente=%s pedido=%r", number[-4:], job["text"])
             reply = handle_command(number, job["text"])
             LOG.info("Remetente=%s resposta=%r", number[-4:], reply)
@@ -774,6 +808,29 @@ def alert_message(job):
     return f"Alerta: {label} atingiu {value:g} {unit} (limite de {limit:g} {unit}).", "alerta personalizado"
 
 
+def send_voice_or_text(job):
+    number, text, source = job["number"], job["text"], job["origem"]
+    if LIVE and VOICE_ENABLED and number in ALLOWED and ELEVEN_KEY and re.fullmatch(r"[A-Za-z0-9]+", ELEVEN_VOICE):
+        try:
+            audio = voice.synthesize(text, ELEVEN_KEY, ELEVEN_VOICE, ELEVEN_MODEL)
+            encoded = base64.b64encode(audio).decode("ascii")
+            result = http_json(UAZ_URL + "/send/media",
+                               {"number": number, "type": "audio", "file": "data:audio/mpeg;base64," + encoded},
+                               {"token": TOKEN}, timeout=22)
+            if not isinstance(result, dict) or result.get("error") or result.get("status") in {"error", "failed"}:
+                raise ValueError("A Uazapi recusou o áudio")
+            LOG.info("WhatsApp aceitou resposta de voz destinatário=%s", number[-4:])
+            return
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            LOG.warning("Resposta de voz indisponível: %s HTTP=%s", type(error).__name__, getattr(error, "code", "-"))
+    send_text(number, text, source)
+
+
+def run_voice_outbox():
+    while True:
+        send_voice_or_text(VOICE_OUTGOING.get())
+
+
 def run_outbox():
     while True:
         topic, job = OUTGOING.get()
@@ -782,6 +839,11 @@ def run_outbox():
                 message = alert_message(job)
                 if message and first_receipt("heat:" + job["id"]):
                     send_text(ALERT, *message)
+            elif job.get("spoken"):
+                try:
+                    VOICE_OUTGOING.put_nowait(job)
+                except queue.Full:
+                    send_text(job["number"], job["text"], job["origem"])
             else:
                 send_text(job["number"], job["text"], job["origem"])
         except Exception as error:
@@ -793,7 +855,7 @@ def main():
         raise SystemExit("Configure URL HTTPS, token da instância e números autorizados.")
     initialize_db()
     configure_broker()
-    for task in (simulator.run, run_commands, run_outbox):
+    for task in (simulator.run, run_commands, run_outbox, run_voice_outbox):
         threading.Thread(target=task, daemon=True).start()
     if LIVE:
         threading.Thread(target=reconcile_inbox, daemon=True).start()

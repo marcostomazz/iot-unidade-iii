@@ -11,6 +11,8 @@ services:
         required: false
       - path: ./unidade3/.env.groq
         required: false
+      - path: ./unidade3/.env.elevenlabs
+        required: false
     ports:
       - "127.0.0.1:8765:8765"
     volumes:
