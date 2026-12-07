@@ -1,0 +1,34 @@
+title: Unidade III · Área externa
+views:
+  - title: Área externa
+    path: area
+    cards:
+      - type: entities
+        title: Leituras atuais
+        entities:
+          - sensor.unidade3_temperatura
+          - sensor.unidade3_umidade
+          - sensor.unidade3_luz_do_celular
+      - type: entities
+        title: Limites de alerta no WhatsApp
+        show_header_toggle: false
+        entities:
+          - input_boolean.unidade3_alerta_temperatura
+          - input_number.unidade3_limite_temperatura
+          - input_boolean.unidade3_alerta_luminosidade
+          - input_number.unidade3_limite_luminosidade
+      - type: history-graph
+        title: Histórico do clima simulado
+        hours_to_show: 3
+        entities:
+          - sensor.unidade3_temperatura
+          - sensor.unidade3_umidade
+      - type: entities
+        title: Teste e controle
+        entities:
+          - select.unidade3_cenario
+          - switch.unidade3_arandelas_simuladas
+          - sensor.unidade3_estado_das_arandelas
+          - input_boolean.unidade3_ponte_fisica
+          - input_text.unidade3_entidade_arandelas
+          - input_text.unidade3_entidade_lux

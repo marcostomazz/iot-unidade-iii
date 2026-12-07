@@ -1,0 +1,213 @@
+input_text:
+  unidade3_entidade_arandelas:
+    name: Entidade física das arandelas
+    max: 100
+  unidade3_entidade_lux:
+    name: Entidade de luminosidade do celular
+    max: 100
+
+input_boolean:
+  unidade3_ponte_fisica:
+    name: Unidade III - autorizar controle das arandelas físicas
+    initial: false
+  unidade3_alerta_temperatura:
+    name: Alerta personalizado de temperatura
+  unidade3_alerta_luminosidade:
+    name: Alerta de luminosidade
+
+input_number:
+  unidade3_limite_temperatura:
+    name: Limite personalizado de temperatura
+    min: 0
+    max: 60
+    step: 1
+    mode: box
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer-alert
+  unidade3_limite_luminosidade:
+    name: Limite de luminosidade
+    min: 1
+    max: 200000
+    step: 1
+    mode: box
+    unit_of_measurement: lx
+    icon: mdi:brightness-7
+
+timer:
+  unidade3_arandelas:
+    name: Tempo das arandelas
+    restore: true
+
+template:
+  - sensor:
+      - name: "Unidade3 Luz do celular"
+        unique_id: unidade3_luz_do_celular
+        default_entity_id: sensor.unidade3_luz_do_celular
+        unit_of_measurement: lx
+        device_class: illuminance
+        state_class: measurement
+        availability: "{{ is_number(states(states('input_text.unidade3_entidade_lux'))) }}"
+        state: "{{ states(states('input_text.unidade3_entidade_lux')) | float(0) }}"
+      - name: "Unidade3 Estado das arandelas"
+        unique_id: unidade3_estado_das_arandelas
+        default_entity_id: sensor.unidade3_estado_das_arandelas
+        availability: "{{ states(states('input_text.unidade3_entidade_arandelas')) in ['on', 'off'] }}"
+        state: "{{ 'Ligadas' if is_state(states('input_text.unidade3_entidade_arandelas'), 'on') else 'Desligadas' }}"
+
+automation:
+  - id: unidade3_alerta_calor
+    alias: "Unidade III | Alertar a partir de 30 °C"
+    triggers:
+      - trigger: template
+        value_template: "{{ states('sensor.unidade3_temperatura') | float(-100) >= 30 }}"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: unidade3/clima/alerta
+          qos: 1
+          payload: >
+            {{ {'temperatura': states('sensor.unidade3_temperatura') | float,
+                'id': now().isoformat()} | to_json }}
+    mode: single
+
+  - id: unidade3_alertas_personalizados
+    alias: "Unidade III | Alertas personalizados do painel"
+    triggers:
+      - trigger: state
+        entity_id: sensor.unidade3_temperatura
+        id: temperatura
+      - trigger: state
+        entity_id: sensor.unidade3_luz_do_celular
+        id: luminosidade
+    variables:
+      sensor: "{{ trigger.id }}"
+      limite: "{{ states('input_number.unidade3_limite_' ~ trigger.id) | float(none) }}"
+      anterior: "{{ trigger.from_state.state | float(none) if trigger.from_state is not none else none }}"
+      atual: "{{ trigger.to_state.state | float(none) if trigger.to_state is not none else none }}"
+    conditions:
+      - condition: template
+        value_template: >
+          {{ is_state('input_boolean.unidade3_alerta_' ~ sensor, 'on')
+             and limite is not none and anterior is not none and atual is not none
+             and anterior < limite <= atual
+             and (sensor != 'temperatura' or limite != 30) }}
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: unidade3/clima/alerta
+          qos: 1
+          payload: >
+            {{ {'sensor': sensor, 'valor': atual, 'limite': limite,
+                'id': sensor ~ ':' ~ trigger.to_state.context.id} | to_json }}
+    mode: queued
+    max: 8
+
+  - id: unidade3_configurar_alertas
+    alias: "Unidade III | Configurar alerta por MQTT"
+    triggers:
+      - trigger: mqtt
+        topic: unidade3/alertas/configurar
+    variables:
+      sensor: "{{ trigger.payload_json.sensor | default('') }}"
+      limite: "{{ trigger.payload_json.limite | default(none) | float(none) }}"
+    conditions:
+      - condition: template
+        value_template: >
+          {{ limite is not none and limite % 1 == 0 and
+             ((sensor == 'temperatura' and 0 <= limite <= 60) or
+              (sensor == 'luminosidade' and 1 <= limite <= 200000)) }}
+    actions:
+      - action: input_number.set_value
+        target:
+          entity_id: "{{ 'input_number.unidade3_limite_' ~ sensor }}"
+        data:
+          value: "{{ limite }}"
+      - action: input_boolean.turn_on
+        target:
+          entity_id: "{{ 'input_boolean.unidade3_alerta_' ~ sensor }}"
+      - action: mqtt.publish
+        data:
+          topic: unidade3/alertas/confirmacao
+          qos: 1
+          payload: "{{ {'id': trigger.payload_json.id, 'estado': limite} | to_json }}"
+    mode: queued
+    max: 8
+
+  - id: unidade3_lux_mqtt
+    alias: "Unidade III | Publicar luz do celular"
+    triggers:
+      - trigger: state
+        entity_id: sensor.unidade3_luz_do_celular
+      - trigger: time_pattern
+        minutes: "/1"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: unidade3/luz/estado
+          retain: true
+          qos: 1
+          payload: >
+            {{ {'lux': states('sensor.unidade3_luz_do_celular') | float(none),
+                'timestamp': as_timestamp(now())} | to_json }}
+
+  - id: unidade3_arandelas_fisicas
+    alias: "Unidade III | Acionar arandelas pelo MQTT"
+    triggers:
+      - trigger: mqtt
+        topic: unidade3/arandelas/fisicas/comando
+    conditions:
+      - condition: state
+        entity_id: input_boolean.unidade3_ponte_fisica
+        state: "on"
+      - condition: template
+        value_template: >
+          {{ trigger.payload_json.acao in ['ON', 'OFF']
+             and 1 <= trigger.payload_json.minutos | int(0) <= 5 }}
+    variables:
+      entidade: "{{ states('input_text.unidade3_entidade_arandelas') }}"
+      solicitado: "{{ 'on' if trigger.payload_json.acao == 'ON' else 'off' }}"
+    actions:
+      - condition: template
+        value_template: "{{ entidade.split('.')[0] in ['switch', 'light'] and states(entidade) in ['on', 'off'] }}"
+      - if: "{{ solicitado == 'on' }}"
+        then:
+          - action: timer.start
+            target:
+              entity_id: timer.unidade3_arandelas
+            data:
+              duration: "{{ '00:%02d:00' | format(trigger.payload_json.minutos | int) }}"
+      - action: "{{ 'homeassistant.turn_on' if solicitado == 'on' else 'homeassistant.turn_off' }}"
+        target:
+          entity_id: "{{ entidade }}"
+      - wait_template: "{{ is_state(entidade, solicitado) }}"
+        timeout: "00:00:08"
+        continue_on_timeout: false
+      - if: "{{ solicitado == 'off' }}"
+        then:
+          - action: timer.cancel
+            target:
+              entity_id: timer.unidade3_arandelas
+      - action: mqtt.publish
+        data:
+          topic: unidade3/arandelas/fisicas/confirmacao
+          qos: 1
+          payload: "{{ {'id': trigger.payload_json.id, 'estado': solicitado} | to_json }}"
+    mode: queued
+    max: 4
+
+  - id: unidade3_arandelas_expiracao
+    alias: "Unidade III | Encerrar tempo das arandelas"
+    triggers:
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.unidade3_arandelas
+    variables:
+      entidade: "{{ states('input_text.unidade3_entidade_arandelas') }}"
+    conditions:
+      - condition: template
+        value_template: "{{ entidade.split('.')[0] in ['switch', 'light'] and is_state(entidade, 'on') }}"
+    actions:
+      - action: homeassistant.turn_off
+        target:
+          entity_id: "{{ entidade }}"

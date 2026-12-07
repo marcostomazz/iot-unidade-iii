@@ -1,0 +1,4 @@
+services:
+  homeassistant:
+    ports:
+      - "${HA_LAN_IP:?Informe o IPv4 da rede local}:8123:8123"

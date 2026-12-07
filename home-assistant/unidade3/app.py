@@ -1,0 +1,746 @@
+"""Unidade III: sensor simulado, ponte WhatsApp e agente com ferramentas."""
+
+import hmac
+import json
+import logging
+import math
+import os
+import queue
+import re
+import sqlite3
+import statistics
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+import paho.mqtt.client as mqtt
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+LOG = logging.getLogger("unidade3")
+DB = os.getenv("IOT_DB", "/dados/unidade3.sqlite")
+KEY = os.getenv("GROQ_API_KEY", "")
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b") or "openai/gpt-oss-120b"
+UAZ_URL = os.getenv("UAZAPI_URL", "").rstrip("/")
+TOKEN = os.getenv("UAZAPI_TOKEN", "")
+LIVE = os.getenv("WHATSAPP_ENABLED", "false").lower() == "true"
+PHYSICAL = os.getenv("ACTUATOR_MODE", "simulation") == "physical"
+ALLOWED = {
+    value.strip() for value in os.getenv("ALLOWED_NUMBERS", "").split(",")
+    if re.fullmatch(r"[1-9][0-9]{7,14}", value.strip())
+}
+LID_ALIASES = {
+    lid: number for pair in os.getenv("WHATSAPP_LID_ALIASES", "").split(",")
+    for lid, separator, number in [pair.strip().partition(":")]
+    if separator and re.fullmatch(r"[0-9]+@lid", lid) and number in ALLOWED
+}
+ALERT = os.getenv("ALERT_NUMBER", "").strip() or next(iter(sorted(ALLOWED)), "")
+
+ROOT = "unidade3/"
+CLIMATE = ROOT + "clima/estado"
+SCENARIO = ROOT + "cenario/estado"
+SET_SCENARIO = ROOT + "cenario/comando"
+SIM_STATE = ROOT + "arandelas/simuladas/estado"
+SIM_COMMAND = ROOT + "arandelas/simuladas/comando"
+PHYS_COMMAND = ROOT + "arandelas/fisicas/comando"
+PHYS_ACK = ROOT + "arandelas/fisicas/confirmacao"
+ALERT_TOPIC = ROOT + "clima/alerta"
+ALERT_CONFIG = ROOT + "alertas/configurar"
+ALERT_ACK = ROOT + "alertas/confirmacao"
+LUX_TOPIC = ROOT + "luz/estado"
+BOT_IN = "bot/entrada"
+BOT_OUT = "bot/saida"
+
+SCENARIOS = {"Normal": ((24, 55),), "Onda de calor": ((29, 47), (30, 44), (32, 41), (28, 46)),
+             "Ar seco": ((25, 39), (26, 34), (25, 47))}
+SENSORS = {"temperatura": "°C", "umidade": "%"}
+ALERT_LIMITS = {"temperatura": (0, 60, "°C"), "luminosidade": (1, 200_000, "lux")}
+MAX_MINUTES = 5
+PENDING = {}
+MESSAGE_TIMES = defaultdict(deque)
+JOBS = queue.Queue(maxsize=100)
+OUTGOING = queue.Queue(maxsize=100)
+INBOX_WAKE = threading.Event()
+ACKS = {}
+ACK_CONDITION = threading.Condition()
+LUX = None
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="iot-unidade3")
+
+
+def initialize_db():
+    with sqlite3.connect(DB) as db:
+        db.executescript("""
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS readings (
+                time REAL NOT NULL, temperatura REAL NOT NULL, umidade REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS readings_time ON readings(time);
+            CREATE TABLE IF NOT EXISTS received (
+                id TEXT PRIMARY KEY, time REAL NOT NULL
+            );
+        """)
+
+
+def first_receipt(message_id):
+    with sqlite3.connect(DB) as db:
+        db.execute("DELETE FROM received WHERE time < ?", (time.time() - 7 * 86400,))
+        return db.execute("INSERT OR IGNORE INTO received VALUES (?, ?)",
+                          (message_id, time.time())).rowcount == 1
+
+
+def publish(topic, payload, retain=False):
+    if isinstance(payload, dict):
+        payload = json.dumps(payload, ensure_ascii=False)
+    result = client.publish(topic, payload, qos=1, retain=retain)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        raise RuntimeError("MQTT indisponível")
+    return result
+
+
+def announce_entities():
+    device = {"identifiers": ["unidade3_clima"], "name": "Unidade III"}
+    entities = [
+        ("sensor", "temperatura", "Temperatura simulada",
+         {"state_topic": CLIMATE, "value_template": "{{ value_json.temperatura }}",
+          "device_class": "temperature", "unit_of_measurement": "°C", "state_class": "measurement",
+          "expire_after": 120}),
+        ("sensor", "umidade", "Umidade simulada",
+         {"state_topic": CLIMATE, "value_template": "{{ value_json.umidade }}",
+          "device_class": "humidity", "unit_of_measurement": "%", "state_class": "measurement",
+          "expire_after": 120}),
+        ("select", "cenario", "Cenário", {"state_topic": SCENARIO, "command_topic": SET_SCENARIO,
+                                        "options": list(SCENARIOS)}),
+        ("switch", "arandelas_simuladas", "Arandelas simuladas",
+         {"state_topic": SIM_STATE, "command_topic": SIM_COMMAND}),
+    ]
+    for domain, slug, name, properties in entities:
+        publish(f"homeassistant/{domain}/unidade3_{slug}/config",
+                {"unique_id": f"unidade3_{slug}", "default_entity_id": f"{domain}.unidade3_{slug}",
+                 "name": name, "device": device, **properties}, retain=True)
+
+
+def on_connect(mqtt_client, userdata, flags, reason, properties):
+    if reason.is_failure:
+        LOG.error("MQTT: %s", reason)
+        return
+    mqtt_client.subscribe([(topic, 1) for topic in
+                           (SET_SCENARIO, SIM_COMMAND, PHYS_ACK, ALERT_ACK, ALERT_TOPIC, LUX_TOPIC,
+                            BOT_IN, BOT_OUT)])
+    announce_entities()
+    LOG.info("MQTT conectado e entidades anunciadas")
+
+
+def on_message(mqtt_client, userdata, message):
+    global LUX
+    try:
+        raw = message.payload.decode()
+        if message.topic in (PHYS_ACK, ALERT_ACK):
+            payload = json.loads(raw)
+            with ACK_CONDITION:
+                if payload.get("id") in ACKS:
+                    ACKS[payload["id"]] = payload.get("estado")
+                    ACK_CONDITION.notify_all()
+        elif message.topic == LUX_TOPIC:
+            LUX = parse_lux(raw, retained=message.retain)
+        elif message.topic in (ALERT_TOPIC, BOT_OUT):
+            OUTGOING.put_nowait((message.topic, json.loads(raw)))
+        elif message.topic in (SIM_COMMAND, SET_SCENARIO):
+            if message.topic == SIM_COMMAND:
+                command = {"acao": raw, "minutos": MAX_MINUTES} if raw in {"ON", "OFF"} else json.loads(raw)
+                minutes = command.get("minutos")
+                if command.get("acao") in {"ON", "OFF"} and type(minutes) is int and 1 <= minutes <= MAX_MINUTES:
+                    on = command["acao"] == "ON"
+                    simulator.switch(on, minutes)
+                    with ACK_CONDITION:
+                        if command.get("id") in ACKS:
+                            ACKS[command["id"]] = "on" if on else "off"
+                            ACK_CONDITION.notify_all()
+            elif message.topic == SET_SCENARIO:
+                simulator.select(raw)
+        else:
+            JOBS.put_nowait((message.topic, json.loads(raw)))
+    except (ValueError, KeyError, TypeError, AttributeError, queue.Full):
+        LOG.warning("Evento MQTT inválido ou fila cheia: %s", message.topic)
+
+
+def parse_lux(raw, *, retained=False):
+    try:
+        sample = json.loads(raw)
+        if isinstance(sample, dict):
+            value = float(sample["lux"])
+            age = time.time() - float(sample["timestamp"])
+        elif not retained:
+            value = float(sample)
+            age = 0
+        else:
+            return None
+        if math.isfinite(value) and value >= 0 and -5 <= age < 120:
+            return value, time.monotonic() - max(age, 0)
+    except (ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+class Simulator:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.scenario = "Normal"
+        self.index = 0
+        self.sim_until = 0
+        self.wake = threading.Event()
+
+    def select(self, name):
+        if name in SCENARIOS:
+            with self.lock:
+                self.scenario = name
+                self.index = 0
+                self.wake.set()
+
+    def switch(self, on, minutes=MAX_MINUTES):
+        with self.lock:
+            self.sim_until = time.monotonic() + minutes * 60 if on else 0
+            publish(SIM_STATE, "ON" if on else "OFF", retain=True)
+
+    def run(self):
+        while True:
+            try:
+                if client.is_connected():
+                    self.step()
+            except Exception as error:
+                LOG.error("Simulador: %s", type(error).__name__)
+            self.wake.wait(10)
+
+    def step(self):
+        with self.lock:
+            self.wake.clear()
+            name = self.scenario
+            sequence = SCENARIOS[name]
+            temperature, humidity = sequence[self.index]
+            self.index = (self.index + 1) % len(sequence)
+            if self.index == 0:
+                self.scenario = "Normal"
+            if self.sim_until <= time.monotonic():
+                self.sim_until = 0
+                publish(SIM_STATE, "OFF", retain=True)
+            elif self.sim_until:
+                publish(SIM_STATE, "ON", retain=True)
+        timestamp = time.time()
+        publish(SCENARIO, name, retain=True)
+        publish(CLIMATE, {"temperatura": temperature, "umidade": humidity,
+                          "origem": "simulação", "timestamp": timestamp})
+        with sqlite3.connect(DB) as db:
+            db.execute("INSERT INTO readings VALUES (?, ?, ?)", (timestamp, temperature, humidity))
+            db.execute("DELETE FROM readings WHERE time < ?", (timestamp - 7 * 86400,))
+
+
+simulator = Simulator()
+
+
+def http_json(url, body, headers, timeout=12):
+    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+def send_text(number, text, source):
+    if LIVE and number in ALLOWED:
+        try:
+            result = http_json(UAZ_URL + "/send/text", {"number": number, "text": text},
+                               {"token": TOKEN})
+            LOG.info("WhatsApp aceitou envio tipo=%s destinatário=%s", source, number[-4:])
+            return result
+        except urllib.error.HTTPError as error:
+            LOG.error("Falha Uazapi tipo=%s HTTP=%s", source, error.code)
+            return None
+        except (OSError, ValueError) as error:
+            LOG.error("Falha Uazapi tipo=%s erro=%s", source, type(error).__name__)
+            return None
+    LOG.info("Saída local (%s): %s", source, text)
+    return None
+
+
+def answer(number, text, source="resposta"):
+    publish(BOT_OUT, {"number": number, "text": text, "origem": source})
+
+
+def parse_event(payload):
+    token = payload.get("token")
+    if not TOKEN or not isinstance(token, str) or not hmac.compare_digest(TOKEN, token):
+        return 403, None
+    message = payload.get("message")
+    if payload.get("EventType") != "messages" or not isinstance(message, dict):
+        return 204, None
+    if message.get("fromMe") is not False or message.get("isGroup") is not False:
+        return 204, None
+    if message.get("wasSentByApi"):
+        return 204, None
+    sender = message.get("sender")
+    if not isinstance(sender, str):
+        return 204, None
+    direct = re.fullmatch(r"([1-9][0-9]{7,14})(?:@s\.whatsapp\.net)?", sender)
+    number = direct[1] if direct else None
+    if not number and re.fullmatch(r"[0-9]+@lid", sender):
+        # Uazapi pode incluir o JID telefônico alternativo em eventos com LID.
+        alternate = message.get("sender_pn", "")
+        if isinstance(alternate, str):
+            direct = re.fullmatch(r"([1-9][0-9]{7,14})@s\.whatsapp\.net", alternate)
+        number = direct[1] if direct else LID_ALIASES.get(sender)
+    text = message.get("text")
+    message_id = message.get("messageid") or message.get("id")
+    if not number or not isinstance(text, str) or not isinstance(message_id, str):
+        return 204, None
+    if number not in ALLOWED or not text.strip() or not 0 < len(message_id) <= 256:
+        return 204, None
+    return 202, {"number": number, "text": text.strip()[:500], "id": message_id}
+
+
+def lookup_candidate(payload):
+    """A entrega pode omitir campos que aparecem no registro da mensagem."""
+    if payload.get("EventType") != "messages":
+        return None
+    message = payload.get("message")
+    if not isinstance(message, dict) or any(
+        message.get(field) is True for field in ("fromMe", "isGroup", "wasSentByApi")
+    ):
+        return None
+    references = {
+        value for field in ("id", "messageid")
+        if isinstance(value := message.get(field), str) and 0 < len(value) <= 256
+    }
+    return sorted(references) or None
+
+
+def resolve_event(references):
+    if not TOKEN or not UAZ_URL:
+        return None
+    headers = {"token": TOKEN}
+    identifiers = set(references)
+    identifiers.update(value.rsplit(":", 1)[1] for value in references if ":" in value)
+
+    def fetch(path, criteria):
+        try:
+            return http_json(UAZ_URL + path, criteria, headers)
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return {}
+            raise
+
+    def identify(result):
+        for message in result.get("messages") or []:
+            if identifiers.intersection((message.get("id"), message.get("messageid"))):
+                event = parse_event({"EventType": "messages", "token": TOKEN, "message": message})[1]
+                if event:
+                    return event
+        return None
+
+    for delay in (0, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+        for reference in references:
+            result = identify(fetch("/message/find", {"id": reference, "limit": 1}))
+            if result:
+                return result
+        if delay == 0:
+            continue
+        # A referência do webhook pode usar outro JID. Correlacione pelo ID da
+        # mensagem consultando apenas as conversas dos telefones autorizados.
+        for number in sorted(ALLOWED):
+            chat = fetch("/chat/details", {"number": number, "preview": False})
+            for jid in dict.fromkeys((chat.get("wa_chatid"), chat.get("wa_chatlid"))):
+                if jid:
+                    result = identify(fetch("/message/find", {"chatid": jid, "limit": 12}))
+                    if result:
+                        return result
+    LOG.info("Webhook: não foi possível confirmar uma mensagem autorizada no registro da Uazapi")
+    return None
+
+
+def recent_inbox_messages(number, chat_id, cutoff):
+    records = http_json(UAZ_URL + "/message/find", {"chatid": chat_id, "limit": 20}, {"token": TOKEN})
+    pending = []
+    for message in records.get("messages") or []:
+        timestamp = message.get("messageTimestamp")
+        if type(timestamp) is not int or timestamp < cutoff or timestamp > time.time() * 1000 + 5_000:
+            continue
+        status, event = parse_event({"EventType": "messages", "token": TOKEN, "message": message})
+        if status == 202 and event["number"] == number:
+            pending.append((timestamp, event))
+    return sorted(pending, key=lambda entry: entry[0])
+
+
+def reconcile_inbox():
+    # Não execute mensagens antigas ao ativar o serviço pela primeira vez.
+    started_at = int(time.time() * 1_000)
+    chat_ids = {}
+    queued = {}
+    while True:
+        cutoff = max(started_at, int(time.time() * 1_000) - 120_000)
+        queued = {key: timestamp for key, timestamp in queued.items() if timestamp >= cutoff}
+        for number in sorted(ALLOWED):
+            try:
+                if number not in chat_ids:
+                    chat = http_json(UAZ_URL + "/chat/details", {"number": number, "preview": False},
+                                     {"token": TOKEN})
+                    chat_id = chat.get("wa_chatid") or chat.get("wa_chatlid")
+                    if not isinstance(chat_id, str) or not re.fullmatch(r"[0-9]+@(lid|s\.whatsapp\.net)", chat_id):
+                        continue
+                    chat_ids[number] = chat_id
+                for timestamp, event in recent_inbox_messages(number, chat_ids[number], cutoff):
+                    if event["id"] not in queued:
+                        JOBS.put_nowait((BOT_IN, event))
+                        queued[event["id"]] = timestamp
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    chat_ids.pop(number, None)
+                else:
+                    LOG.warning("Reconciliação da caixa de entrada: HTTP %s", error.code)
+            except (OSError, ValueError, TypeError, AttributeError, queue.Full) as error:
+                LOG.warning("Reconciliação da caixa de entrada: %s", type(error).__name__)
+        INBOX_WAKE.wait(8)
+        INBOX_WAKE.clear()
+
+
+class Webhook(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def finish_with(self, status, body=None):
+        self.send_response(status)
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.finish_with(200 if client.is_connected() else 503,
+                             {"mqtt": client.is_connected()})
+        else:
+            self.finish_with(404)
+
+    def do_POST(self):
+        if self.path != "/webhook/uazapi":
+            self.finish_with(404)
+            return
+        try:
+            self.connection.settimeout(5)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                self.finish_with(413)
+                return
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("payload")
+            status, event = parse_event(payload)
+            if status == 204 and (candidate := lookup_candidate(payload)):
+                LOG.info("Webhook: verificando evento incompleto no registro da Uazapi")
+                if LIVE:
+                    INBOX_WAKE.set()
+                else:
+                    JOBS.put_nowait((BOT_IN, {"lookup": candidate}))
+                status = 202
+            if event is not None:
+                delivery = publish(BOT_IN, event)
+                delivery.wait_for_publish(timeout=3)
+                if not delivery.is_published():
+                    raise RuntimeError("MQTT não confirmou o recebimento")
+            self.finish_with(status)
+        except (ValueError, TypeError, TimeoutError):
+            self.finish_with(400)
+        except (RuntimeError, OSError, queue.Full):
+            self.finish_with(503)
+
+
+def configure_broker():
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect_async(os.getenv("MQTT_HOST", "mosquitto"), 1883, 30)
+    client.loop_start()
+
+
+def read_sensor(sensor):
+    if sensor == "luminosidade":
+        sample = LUX
+        if sample and time.monotonic() - sample[1] < 120:
+            return {"sensor": sensor, "valor": sample[0], "unidade": "lux", "origem": "celular"}
+        return {"erro": "O sensor do celular ainda não forneceu uma leitura disponível."}
+    if sensor not in SENSORS:
+        return {"erro": "Sensor fora da lista autorizada."}
+    with sqlite3.connect(DB) as db:
+        row = db.execute("SELECT temperatura, umidade, time FROM readings ORDER BY time DESC LIMIT 1").fetchone()
+    if row is None or time.time() - row[2] > 120:
+        return {"erro": "Leitura climática indisponível."}
+    return {"sensor": sensor, "valor": row[list(SENSORS).index(sensor)], "unidade": SENSORS[sensor],
+            "origem": "simulação"}
+
+
+def read_history(sensor, hours):
+    if sensor not in SENSORS or type(hours) is not int or not 1 <= hours <= 24:
+        return {"erro": "Escolha temperatura ou umidade e um período de 1 a 24 horas."}
+    with sqlite3.connect(DB) as db:
+        rows = db.execute("SELECT temperatura, umidade, time FROM readings WHERE time >= ? ORDER BY time",
+                          (time.time() - hours * 3600,)).fetchall()
+    values = [row[list(SENSORS).index(sensor)] for row in rows]
+    if not values:
+        return {"erro": "Ainda não há dados nesse período."}
+    change = values[-1] - values[0]
+    return {"sensor": sensor, "horas_solicitadas": hours, "amostras": len(values),
+            "minutos_cobertos": round((rows[-1][2] - rows[0][2]) / 60, 1),
+            "media": round(statistics.mean(values), 2), "minimo": min(values), "maximo": max(values),
+            "tendencia": ("dados insuficientes" if len(values) == 1 else "subindo" if change > 0
+                         else "caindo" if change < 0 else "estável"),
+            "unidade": SENSORS[sensor], "origem": "simulação"}
+
+
+def request_mqtt_confirmation(topic, payload):
+    request_id = uuid4().hex
+    with ACK_CONDITION:
+        ACKS[request_id] = None
+        try:
+            publish(topic, {**payload, "id": request_id})
+            received = ACK_CONDITION.wait_for(lambda: ACKS[request_id] is not None, timeout=12)
+            return ACKS[request_id] if received else None
+        finally:
+            ACKS.pop(request_id, None)
+
+
+def change_light(action, minutes):
+    turn_on = action == "ligar"
+    result = request_mqtt_confirmation(PHYS_COMMAND if PHYSICAL else SIM_COMMAND,
+                                       {"acao": "ON" if turn_on else "OFF", "minutos": minutes})
+    if result != ("on" if turn_on else "off"):
+        return {"erro": "O Home Assistant não confirmou o estado. Verifique o interruptor."}
+    return {"estado": "ligadas" if turn_on else "desligadas",
+            "origem": "interruptor físico" if PHYSICAL else "simulação"}
+
+
+def configure_alert(number, sensor, limit):
+    if number != ALERT or number not in ALLOWED:
+        return {"erro": "Somente o destinatário configurado dos alertas pode alterar os limites pelo WhatsApp."}
+    if sensor not in ALERT_LIMITS:
+        return {"erro": "Escolha temperatura ou luminosidade para o alerta."}
+    minimum, maximum, unit = ALERT_LIMITS[sensor]
+    if type(limit) is not int or not minimum <= limit <= maximum:
+        return {"erro": f"Use um valor inteiro entre {minimum:g} e {maximum:g} {unit}."}
+    if request_mqtt_confirmation(ALERT_CONFIG, {"sensor": sensor, "limite": limit}) != limit:
+        return {"erro": "O Home Assistant não confirmou a configuração do alerta."}
+    return {"alerta": sensor, "limite": limit, "unidade": unit}
+
+
+def request_control(number, device, action, minutes=MAX_MINUTES):
+    if number not in ALLOWED or device != "arandelas" or action not in {"ligar", "desligar"}:
+        return {"erro": "Dispositivo ou ação fora da lista autorizada."}
+    if type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
+        return {"erro": f"Use um tempo de 1 a {MAX_MINUTES} minutos."}
+    if PHYSICAL:
+        PENDING[number] = (time.monotonic() + 60, action, minutes)
+        return {"confirmacao": f"Confirma {action} as arandelas físicas? Responda SIM em até 60 segundos."}
+    return change_light(action, minutes)
+
+
+def declaration(name, description, fields, required):
+    return {"type": "function", "function": {"name": name, "description": description,
+            "parameters": {"type": "object", "properties": fields, "required": required,
+                           "additionalProperties": False}}}
+
+
+def tool_enum(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+TOOLS = [
+    declaration("ler_sensor", "Lê a última medição disponível.",
+                {"sensor": tool_enum(*SENSORS, "luminosidade")}, ["sensor"]),
+    declaration("consultar_historico", "Resume medições simuladas em até 24 horas.",
+                {"sensor": tool_enum(*SENSORS), "horas": {"type": "integer"}}, ["sensor", "horas"]),
+    declaration("controlar_dispositivo", "Solicita ligar ou desligar as arandelas.",
+                {"dispositivo": tool_enum("arandelas"), "acao": tool_enum("ligar", "desligar"),
+                 "minutos": {"type": "integer"}}, ["dispositivo", "acao"]),
+    declaration("definir_alerta", "Configura o alerta quando o valor atravessa o limite para cima. "
+                "Use apenas quando o usuário pedir um alerta acima de um valor inteiro explícito.",
+                {"sensor": tool_enum(*ALERT_LIMITS), "limite": {"type": "integer"}}, ["sensor", "limite"]),
+]
+
+
+def tool_result(number, name, args):
+    if not isinstance(args, dict):
+        return {"erro": "Argumentos inválidos."}
+    if name == "ler_sensor" and isinstance(args.get("sensor"), str):
+        return read_sensor(args["sensor"])
+    if name == "consultar_historico" and isinstance(args.get("sensor"), str):
+        return read_history(args["sensor"], args.get("horas"))
+    if name == "controlar_dispositivo" and isinstance(args.get("acao"), str):
+        return request_control(number, args.get("dispositivo"), args["acao"], args.get("minutos", MAX_MINUTES))
+    if name == "definir_alerta" and isinstance(args.get("sensor"), str):
+        return configure_alert(number, args["sensor"], args.get("limite"))
+    return {"erro": "Ferramenta ou argumentos fora da lista autorizada."}
+
+
+def generate_with_groq(number, text):
+    messages = [
+        {"role": "system", "content": (
+            "Este é um laboratório de IoT. Responda em português e seja breve. Consulte as ferramentas "
+            "para qualquer valor ou estado. Identifique medições simuladas. Controle somente quando "
+            "o usuário pedir explicitamente e não invente confirmação, cenários ou automações futuras. "
+            "Ao resumir o histórico, informe a cobertura real em minutos e a quantidade de amostras."
+        )},
+        {"role": "user", "content": text},
+    ]
+    for turn in range(2):
+        response = http_json(
+            "https://api.groq.com/openai/v1/chat/completions",
+            {"model": MODEL, "messages": messages, "tools": TOOLS,
+             "tool_choice": "none" if turn else "auto",
+             "reasoning_effort": "low", "max_completion_tokens": 512},
+            {"Authorization": f"Bearer {KEY}", "User-Agent": "IoT-Unidade-III/1.0"}, timeout=15,
+        )
+        message = response["choices"][0]["message"]
+        calls = message.get("tool_calls") or []
+        if not calls:
+            return (message.get("content") or "").strip()
+        if turn or len(calls) != 1:
+            return "Faça um pedido por mensagem."
+        call = calls[0]
+        function = call["function"]
+        name = function["name"]
+        result = tool_result(number, name, json.loads(function["arguments"]))
+        LOG.info("Remetente=%s ferramenta=%s resultado=%s", number[-4:], name, result)
+        if name in {"controlar_dispositivo", "definir_alerta"}:
+            return format_result(result)
+        messages.extend([
+            {"role": "assistant", "content": message.get("content"), "tool_calls": calls},
+            {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)},
+        ])
+    return ""
+
+
+def format_result(result):
+    if "erro" in result:
+        return result["erro"]
+    if "confirmacao" in result:
+        return result["confirmacao"]
+    if "estado" in result:
+        return f"Arandelas {result['estado']} ({result['origem']})."
+    if "alerta" in result:
+        return (f"Alerta de {result['alerta']} configurado para {result['limite']:g} {result['unidade']}. "
+                "Avisarei quando a leitura subir de abaixo do limite até ele ou mais.")
+    return f"{result['sensor'].capitalize()}: {result['valor']:g} {result['unidade']} ({result['origem']})."
+
+
+def handle_command(number, text):
+    command = text.strip().casefold()
+    if command == "sim":
+        pending = PENDING.pop(number, None)
+        if pending and pending[0] >= time.monotonic():
+            result = change_light(pending[1], pending[2])
+            LOG.info("Remetente=%s confirmou ação=%s resultado=%s", number[-4:], pending[1], result)
+            return format_result(result)
+        return "Não há uma confirmação pendente."
+    if command == "não":
+        PENDING.pop(number, None)
+        return "Pedido cancelado."
+    direct_action = re.fullmatch(r"/(ligar|desligar) arandelas", command)
+    if direct_action:
+        return format_result(request_control(number, "arandelas", direct_action[1]))
+    if command.startswith("/alerta"):
+        direct_alert = re.fullmatch(r"/alerta (temperatura|luz|luminosidade) (\d{1,6})", command)
+        if not direct_alert:
+            return "Use /alerta temperatura 32 ou /alerta luz 1000."
+        sensor = "temperatura" if direct_alert[1] == "temperatura" else "luminosidade"
+        return format_result(configure_alert(number, sensor, int(direct_alert[2])))
+    direct_sensor = {"/temperatura": "temperatura", "/umidade": "umidade", "/luz": "luminosidade"}
+    if command in direct_sensor:
+        return format_result(read_sensor(direct_sensor[command]))
+    if KEY:
+        try:
+            reply = generate_with_groq(number, text)
+            if reply:
+                return reply
+        except urllib.error.HTTPError as error:
+            LOG.warning("Groq indisponível: HTTP %s", error.code)
+            if error.code == 429:
+                return "A Groq atingiu o limite de uso. Use /temperatura, /umidade, /luz ou /ligar arandelas enquanto isso."
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            LOG.error("Groq indisponível: %s", type(error).__name__)
+    return "Comandos disponíveis: /temperatura, /umidade, /luz, /ligar arandelas e /desligar arandelas."
+
+
+def run_commands():
+    while True:
+        _, job = JOBS.get()
+        try:
+            if "lookup" in job:
+                job = resolve_event(job["lookup"])
+                if job is None:
+                    continue
+            number = job["number"]
+            if number not in ALLOWED or not first_receipt("command:" + job["id"]):
+                continue
+            now = time.monotonic()
+            recent = MESSAGE_TIMES[number]
+            while recent and recent[0] <= now - 60:
+                recent.popleft()
+            if len(recent) >= 8:
+                LOG.info("Limite por minuto aplicado ao remetente=%s", number[-4:])
+                continue
+            recent.append(now)
+            LOG.info("Remetente=%s pedido=%r", number[-4:], job["text"])
+            reply = handle_command(number, job["text"])
+            LOG.info("Remetente=%s resposta=%r", number[-4:], reply)
+            answer(number, reply)
+        except Exception as error:
+            LOG.error("Processamento do comando falhou: %s", type(error).__name__)
+
+
+def alert_message(job):
+    if "temperatura" in job:
+        temperature = float(job["temperatura"])
+        if math.isfinite(temperature) and temperature >= 30:
+            return f"Alerta: temperatura simulada atingiu {temperature:g} °C.", "alerta fixo"
+        return None
+    sensor = job.get("sensor")
+    if sensor not in ALERT_LIMITS:
+        return None
+    minimum, maximum, unit = ALERT_LIMITS[sensor]
+    value, limit = float(job["valor"]), float(job["limite"])
+    if not (math.isfinite(value) and minimum <= limit <= maximum and value >= limit):
+        return None
+    label = "temperatura simulada" if sensor == "temperatura" else "luminosidade real do A53"
+    return f"Alerta: {label} atingiu {value:g} {unit} (limite de {limit:g} {unit}).", "alerta personalizado"
+
+
+def run_outbox():
+    while True:
+        topic, job = OUTGOING.get()
+        try:
+            if topic == ALERT_TOPIC:
+                message = alert_message(job)
+                if message and first_receipt("heat:" + job["id"]):
+                    send_text(ALERT, *message)
+            else:
+                send_text(job["number"], job["text"], job["origem"])
+        except Exception as error:
+            LOG.error("Processamento da saída falhou: %s", type(error).__name__)
+
+
+def main():
+    if LIVE and (not UAZ_URL.startswith("https://") or not TOKEN or not ALLOWED or ALERT not in ALLOWED):
+        raise SystemExit("Configure URL HTTPS, token da instância e números autorizados.")
+    initialize_db()
+    configure_broker()
+    for task in (simulator.run, run_commands, run_outbox):
+        threading.Thread(target=task, daemon=True).start()
+    if LIVE:
+        threading.Thread(target=reconcile_inbox, daemon=True).start()
+    LOG.info("Projeto iniciado (WhatsApp real=%s, Groq configurada=%s, atuador físico=%s)",
+             LIVE, bool(KEY), PHYSICAL)
+    ThreadingHTTPServer(("0.0.0.0", 8765), Webhook).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

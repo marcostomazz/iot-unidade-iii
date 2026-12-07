@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+certs/
+.env
+.env.groq
+pidgin-monitor/

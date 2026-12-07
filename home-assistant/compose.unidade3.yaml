@@ -1,0 +1,21 @@
+services:
+  unidade3:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    entrypoint: ["python", "-u", "/projeto/app.py"]
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    env_file:
+      - path: ./unidade3/.env
+        required: false
+      - path: ./unidade3/.env.groq
+        required: false
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./unidade3:/projeto:ro
+      - unidade3_data:/dados
+
+volumes:
+  unidade3_data:
