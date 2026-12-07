@@ -4,6 +4,8 @@ Projeto final de Internet das Coisas, Unidade III. **Marcos e Herick**.
 
 Um Galaxy A53 envia a luminosidade real ao Home Assistant. Um simulador publica temperatura e umidade no Mosquitto. O painel acompanha as leituras e o Home Assistant dispara alertas pelo WhatsApp. O bot usa a Uazapi como canal e a Groq, com GPT-OSS 120B, para interpretar pedidos em linguagem natural.
 
+A aba **Dispositivos e modos** reúne arandelas, ar-condicionado, ventilador, bomba d’água e umidificador simulados. O **Modo Dormir** aplica regras de contexto e reage à umidade. A demonstração pode ser executada pelo painel ou pelo WhatsApp, conforme o [guia do modo](home-assistant/unidade3/README.md#controlar-dispositivos-e-demonstrar-o-modo-dormir).
+
 ## Entrega
 
 | Material | Arquivo |

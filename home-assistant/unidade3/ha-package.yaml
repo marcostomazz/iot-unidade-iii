@@ -14,6 +14,13 @@ input_boolean:
     name: Alerta personalizado de temperatura
   unidade3_alerta_luminosidade:
     name: Alerta de luminosidade
+  unidade3_modo_dormir:
+    name: Modo Dormir
+    icon: mdi:weather-night
+    initial: false
+  unidade3_ar_iniciado_pelo_modo:
+    name: Ar-condicionado iniciado pelo Modo Dormir
+    initial: false
 
 input_number:
   unidade3_limite_temperatura:
@@ -37,6 +44,9 @@ timer:
   unidade3_arandelas:
     name: Tempo das arandelas
     restore: true
+  unidade3_sessao_dormir:
+    name: Sessão do Modo Dormir
+    duration: "00:05:00"
 
 template:
   - sensor:
@@ -55,6 +65,125 @@ template:
         state: "{{ 'Ligadas' if is_state(states('input_text.unidade3_entidade_arandelas'), 'on') else 'Desligadas' }}"
 
 automation:
+  - id: unidade3_modo_por_mqtt
+    alias: "Unidade III | Selecionar modo pelo agente"
+    triggers:
+      - trigger: mqtt
+        topic: unidade3/modo/comando
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.payload_json.modo | default('') in ['dormir', 'normal'] and trigger.payload_json.id is defined }}"
+    actions:
+      - action: "{{ 'input_boolean.turn_on' if trigger.payload_json.modo == 'dormir' else 'input_boolean.turn_off' }}"
+        target:
+          entity_id: input_boolean.unidade3_modo_dormir
+      - action: mqtt.publish
+        data:
+          topic: unidade3/modo/confirmacao
+          qos: 1
+          payload: "{{ {'id': trigger.payload_json.id, 'estado': states('input_boolean.unidade3_modo_dormir')} | to_json }}"
+    mode: queued
+
+  - id: unidade3_modo_dormir_regras
+    alias: "Unidade III | Aplicar Modo Dormir"
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.unidade3_modo_dormir
+        from: "off"
+        to: "on"
+        id: entrar
+      - trigger: state
+        entity_id: input_boolean.unidade3_modo_dormir
+        from: "on"
+        to: "off"
+        id: sair
+    actions:
+      - if: "{{ trigger.id == 'entrar' }}"
+        then:
+          - action: timer.start
+            target:
+              entity_id: timer.unidade3_sessao_dormir
+          - action: switch.turn_off
+            target:
+              entity_id:
+                - switch.unidade3_arandelas_simuladas
+                - switch.unidade3_ventilador_simulado
+                - switch.unidade3_bomba_simulada
+          - if:
+              - condition: state
+                entity_id: switch.unidade3_ar_condicionado_simulado
+                state: "off"
+            then:
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: input_boolean.unidade3_ar_iniciado_pelo_modo
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.unidade3_ar_condicionado_simulado
+        else:
+          - action: timer.cancel
+            target:
+              entity_id: timer.unidade3_sessao_dormir
+          - action: switch.turn_off
+            target:
+              entity_id: switch.unidade3_umidificador_simulado
+          - if:
+              - condition: state
+                entity_id: input_boolean.unidade3_ar_iniciado_pelo_modo
+                state: "on"
+            then:
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.unidade3_ar_condicionado_simulado
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.unidade3_ar_iniciado_pelo_modo
+    mode: queued
+
+  - id: unidade3_modo_dormir_expiracao
+    alias: "Unidade III | Encerrar sessão do Modo Dormir"
+    triggers:
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.unidade3_sessao_dormir
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.unidade3_modo_dormir
+
+  - id: unidade3_modo_dormir_umidade
+    alias: "Unidade III | Regular umidade no Modo Dormir"
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.unidade3_modo_dormir
+        to: "on"
+      - trigger: state
+        entity_id: sensor.unidade3_umidade
+    conditions:
+      - condition: state
+        entity_id: input_boolean.unidade3_modo_dormir
+        state: "on"
+    actions:
+      - choose:
+          - conditions: "{{ states('sensor.unidade3_umidade') | float(100) < 40 }}"
+            sequence:
+              - condition: state
+                entity_id: switch.unidade3_umidificador_simulado
+                state: "off"
+              - action: switch.turn_on
+                target:
+                  entity_id: switch.unidade3_umidificador_simulado
+          - conditions: "{{ states('sensor.unidade3_umidade') | float(-1) >= 45 }}"
+            sequence:
+              - condition: state
+                entity_id: switch.unidade3_umidificador_simulado
+                state: "on"
+              - action: switch.turn_off
+                target:
+                  entity_id: switch.unidade3_umidificador_simulado
+    mode: queued
+
   - id: unidade3_alerta_calor
     alias: "Unidade III | Alertar a partir de 30 °C"
     triggers:

@@ -45,6 +45,20 @@ SCENARIO = ROOT + "cenario/estado"
 SET_SCENARIO = ROOT + "cenario/comando"
 SIM_STATE = ROOT + "arandelas/simuladas/estado"
 SIM_COMMAND = ROOT + "arandelas/simuladas/comando"
+DEVICES = {
+    "arandelas": ("Arandelas", "arandelas_simuladas", SIM_STATE, SIM_COMMAND),
+    "ar_condicionado": ("Ar-condicionado", "ar_condicionado_simulado",
+                       ROOT + "dispositivos/ar_condicionado/estado", ROOT + "dispositivos/ar_condicionado/comando"),
+    "ventilador": ("Ventilador", "ventilador_simulado",
+                   ROOT + "dispositivos/ventilador/estado", ROOT + "dispositivos/ventilador/comando"),
+    "bomba": ("Bomba d’água", "bomba_simulada",
+              ROOT + "dispositivos/bomba/estado", ROOT + "dispositivos/bomba/comando"),
+    "umidificador": ("Umidificador", "umidificador_simulado",
+                     ROOT + "dispositivos/umidificador/estado", ROOT + "dispositivos/umidificador/comando"),
+}
+DEVICE_COMMANDS = {command: name for name, (_, _, _, command) in DEVICES.items()}
+MODE_COMMAND = ROOT + "modo/comando"
+MODE_ACK = ROOT + "modo/confirmacao"
 PHYS_COMMAND = ROOT + "arandelas/fisicas/comando"
 PHYS_ACK = ROOT + "arandelas/fisicas/confirmacao"
 ALERT_TOPIC = ROOT + "clima/alerta"
@@ -113,9 +127,9 @@ def announce_entities():
           "expire_after": 120}),
         ("select", "cenario", "Cenário", {"state_topic": SCENARIO, "command_topic": SET_SCENARIO,
                                         "options": list(SCENARIOS)}),
-        ("switch", "arandelas_simuladas", "Arandelas simuladas",
-         {"state_topic": SIM_STATE, "command_topic": SIM_COMMAND}),
     ]
+    entities.extend(("switch", slug, name, {"state_topic": state, "command_topic": command})
+                    for name, slug, state, command in DEVICES.values())
     for domain, slug, name, properties in entities:
         publish(f"homeassistant/{domain}/unidade3_{slug}/config",
                 {"unique_id": f"unidade3_{slug}", "default_entity_id": f"{domain}.unidade3_{slug}",
@@ -127,7 +141,7 @@ def on_connect(mqtt_client, userdata, flags, reason, properties):
         LOG.error("MQTT: %s", reason)
         return
     mqtt_client.subscribe([(topic, 1) for topic in
-                           (SET_SCENARIO, SIM_COMMAND, PHYS_ACK, ALERT_ACK, ALERT_TOPIC, LUX_TOPIC,
+                           (SET_SCENARIO, *DEVICE_COMMANDS, PHYS_ACK, ALERT_ACK, MODE_ACK, ALERT_TOPIC, LUX_TOPIC,
                             BOT_IN, BOT_OUT)])
     announce_entities()
     LOG.info("MQTT conectado e entidades anunciadas")
@@ -137,7 +151,7 @@ def on_message(mqtt_client, userdata, message):
     global LUX
     try:
         raw = message.payload.decode()
-        if message.topic in (PHYS_ACK, ALERT_ACK):
+        if message.topic in (PHYS_ACK, ALERT_ACK, MODE_ACK):
             payload = json.loads(raw)
             with ACK_CONDITION:
                 if payload.get("id") in ACKS:
@@ -147,19 +161,20 @@ def on_message(mqtt_client, userdata, message):
             LUX = parse_lux(raw, retained=message.retain)
         elif message.topic in (ALERT_TOPIC, BOT_OUT):
             OUTGOING.put_nowait((message.topic, json.loads(raw)))
-        elif message.topic in (SIM_COMMAND, SET_SCENARIO):
-            if message.topic == SIM_COMMAND:
-                command = {"acao": raw, "minutos": MAX_MINUTES} if raw in {"ON", "OFF"} else json.loads(raw)
-                minutes = command.get("minutos")
-                if command.get("acao") in {"ON", "OFF"} and type(minutes) is int and 1 <= minutes <= MAX_MINUTES:
-                    on = command["acao"] == "ON"
-                    simulator.switch(on, minutes)
-                    with ACK_CONDITION:
-                        if command.get("id") in ACKS:
-                            ACKS[command["id"]] = "on" if on else "off"
-                            ACK_CONDITION.notify_all()
-            elif message.topic == SET_SCENARIO:
-                simulator.select(raw)
+        elif message.topic in DEVICE_COMMANDS:
+            if message.retain:
+                return
+            command = {"acao": raw, "minutos": MAX_MINUTES} if raw in {"ON", "OFF"} else json.loads(raw)
+            minutes = command.get("minutos")
+            if command.get("acao") in {"ON", "OFF"} and type(minutes) is int and 1 <= minutes <= MAX_MINUTES:
+                on = command["acao"] == "ON"
+                simulator.switch(DEVICE_COMMANDS[message.topic], on, minutes)
+                with ACK_CONDITION:
+                    if command.get("id") in ACKS:
+                        ACKS[command["id"]] = "on" if on else "off"
+                        ACK_CONDITION.notify_all()
+        elif message.topic == SET_SCENARIO:
+            simulator.select(raw)
         else:
             JOBS.put_nowait((message.topic, json.loads(raw)))
     except (ValueError, KeyError, TypeError, AttributeError, queue.Full):
@@ -189,44 +204,59 @@ class Simulator:
         self.lock = threading.Lock()
         self.scenario = "Normal"
         self.index = 0
-        self.sim_until = 0
+        self.sim_until = dict.fromkeys(DEVICES, 0)
         self.wake = threading.Event()
+        self.scenario_changed = False
 
     def select(self, name):
         if name in SCENARIOS:
             with self.lock:
                 self.scenario = name
                 self.index = 0
+                self.scenario_changed = True
                 self.wake.set()
 
-    def switch(self, on, minutes=MAX_MINUTES):
+    def switch(self, device, on, minutes=MAX_MINUTES):
         with self.lock:
-            self.sim_until = time.monotonic() + minutes * 60 if on else 0
-            publish(SIM_STATE, "ON" if on else "OFF", retain=True)
+            self.sim_until[device] = time.monotonic() + minutes * 60 if on else 0
+            self.wake.set()
+            publish(DEVICES[device][2], "ON" if on else "OFF", retain=True)
 
     def run(self):
+        next_reading = 0
         while True:
             try:
+                with self.lock:
+                    self.wake.clear()
+                    now = time.monotonic()
+                    if client.is_connected():
+                        for device, deadline in self.sim_until.items():
+                            if 0 < deadline <= now:
+                                publish(DEVICES[device][2], "OFF", retain=True)
+                                self.sim_until[device] = 0
+                    deadlines = [deadline for deadline in self.sim_until.values() if deadline > now]
+                    sample_due = self.scenario_changed or now >= next_reading
                 if client.is_connected():
-                    self.step()
+                    if sample_due:
+                        self.step()
+                        next_reading = now + 10
+                    self.wake.wait(max(0, min([next_reading, *deadlines]) - time.monotonic()))
+                    continue
             except Exception as error:
                 LOG.error("Simulador: %s", type(error).__name__)
-            self.wake.wait(10)
+            self.wake.wait(1)
 
     def step(self):
         with self.lock:
-            self.wake.clear()
+            self.scenario_changed = False
             name = self.scenario
             sequence = SCENARIOS[name]
             temperature, humidity = sequence[self.index]
             self.index = (self.index + 1) % len(sequence)
             if self.index == 0:
                 self.scenario = "Normal"
-            if self.sim_until <= time.monotonic():
-                self.sim_until = 0
-                publish(SIM_STATE, "OFF", retain=True)
-            elif self.sim_until:
-                publish(SIM_STATE, "ON", retain=True)
+            for device, deadline in self.sim_until.items():
+                publish(DEVICES[device][2], "ON" if deadline > time.monotonic() else "OFF", retain=True)
         timestamp = time.time()
         publish(SCENARIO, name, retain=True)
         publish(CLIMATE, {"temperatura": temperature, "umidade": humidity,
@@ -509,14 +539,25 @@ def request_mqtt_confirmation(topic, payload):
             ACKS.pop(request_id, None)
 
 
-def change_light(action, minutes):
+def change_device(device, action, minutes):
     turn_on = action == "ligar"
-    result = request_mqtt_confirmation(PHYS_COMMAND if PHYSICAL else SIM_COMMAND,
+    name, _, _, command = DEVICES[device]
+    physical = PHYSICAL and device == "arandelas"
+    result = request_mqtt_confirmation(PHYS_COMMAND if physical else command,
                                        {"acao": "ON" if turn_on else "OFF", "minutos": minutes})
     if result != ("on" if turn_on else "off"):
-        return {"erro": "O Home Assistant não confirmou o estado. Verifique o interruptor."}
-    return {"estado": "ligadas" if turn_on else "desligadas",
-            "origem": "interruptor físico" if PHYSICAL else "simulação"}
+        return {"erro": f"Não foi possível confirmar o estado de {name}."}
+    return {"dispositivo": name, "estado": "ON" if turn_on else "OFF",
+            "origem": "interruptor físico" if physical else "simulação"}
+
+
+def set_mode(number, mode):
+    if number not in ALLOWED or mode not in ("dormir", "normal"):
+        return {"erro": "Escolha o modo dormir ou normal."}
+    expected = "on" if mode == "dormir" else "off"
+    if request_mqtt_confirmation(MODE_COMMAND, {"modo": mode}) != expected:
+        return {"erro": "O Home Assistant não confirmou o modo solicitado."}
+    return {"modo": mode}
 
 
 def configure_alert(number, sensor, limit):
@@ -533,14 +574,17 @@ def configure_alert(number, sensor, limit):
 
 
 def request_control(number, device, action, minutes=MAX_MINUTES):
-    if number not in ALLOWED or device != "arandelas" or action not in {"ligar", "desligar"}:
+    if number not in ALLOWED or not isinstance(device, str) or device not in DEVICES or action not in {"ligar", "desligar"}:
         return {"erro": "Dispositivo ou ação fora da lista autorizada."}
     if type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
         return {"erro": f"Use um tempo de 1 a {MAX_MINUTES} minutos."}
-    if PHYSICAL:
-        PENDING[number] = (time.monotonic() + 60, action, minutes)
-        return {"confirmacao": f"Confirma {action} as arandelas físicas? Responda SIM em até 60 segundos."}
-    return change_light(action, minutes)
+    if (PHYSICAL and device == "arandelas") or (device == "bomba" and action == "ligar"):
+        PENDING[number] = (time.monotonic() + 60, device, action, minutes)
+        target = "as arandelas físicas" if device == "arandelas" else "a bomba d’água simulada"
+        return {"confirmacao": f"Confirma {action} {target}? Responda SIM em até 60 segundos."}
+    if action == "desligar" and device == "bomba" and PENDING.get(number, (None, None))[1] == "bomba":
+        PENDING.pop(number, None)
+    return change_device(device, action, minutes)
 
 
 def declaration(name, description, fields, required):
@@ -558,9 +602,12 @@ TOOLS = [
                 {"sensor": tool_enum(*SENSORS, "luminosidade")}, ["sensor"]),
     declaration("consultar_historico", "Resume medições simuladas em até 24 horas.",
                 {"sensor": tool_enum(*SENSORS), "horas": {"type": "integer"}}, ["sensor", "horas"]),
-    declaration("controlar_dispositivo", "Solicita ligar ou desligar as arandelas.",
-                {"dispositivo": tool_enum("arandelas"), "acao": tool_enum("ligar", "desligar"),
+    declaration("controlar_dispositivo", "Liga ou desliga luz (arandelas), ar-condicionado, "
+                "ventilador, bomba d’água ou umidificador.",
+                {"dispositivo": tool_enum(*DEVICES), "acao": tool_enum("ligar", "desligar"),
                  "minutos": {"type": "integer"}}, ["dispositivo", "acao"]),
+    declaration("ativar_modo", "Ativa o Modo Dormir ou retorna ao modo normal quando solicitado.",
+                {"modo": tool_enum("dormir", "normal")}, ["modo"]),
     declaration("definir_alerta", "Configura o alerta quando o valor atravessa o limite para cima. "
                 "Use apenas quando o usuário pedir um alerta acima de um valor inteiro explícito.",
                 {"sensor": tool_enum(*ALERT_LIMITS), "limite": {"type": "integer"}}, ["sensor", "limite"]),
@@ -576,6 +623,8 @@ def tool_result(number, name, args):
         return read_history(args["sensor"], args.get("horas"))
     if name == "controlar_dispositivo" and isinstance(args.get("acao"), str):
         return request_control(number, args.get("dispositivo"), args["acao"], args.get("minutos", MAX_MINUTES))
+    if name == "ativar_modo":
+        return set_mode(number, args.get("modo"))
     if name == "definir_alerta" and isinstance(args.get("sensor"), str):
         return configure_alert(number, args["sensor"], args.get("limite"))
     return {"erro": "Ferramenta ou argumentos fora da lista autorizada."}
@@ -610,7 +659,7 @@ def generate_with_groq(number, text):
         name = function["name"]
         result = tool_result(number, name, json.loads(function["arguments"]))
         LOG.info("Remetente=%s ferramenta=%s resultado=%s", number[-4:], name, result)
-        if name in {"controlar_dispositivo", "definir_alerta"}:
+        if name in {"controlar_dispositivo", "definir_alerta", "ativar_modo"}:
             return format_result(result)
         messages.extend([
             {"role": "assistant", "content": message.get("content"), "tool_calls": calls},
@@ -625,7 +674,9 @@ def format_result(result):
     if "confirmacao" in result:
         return result["confirmacao"]
     if "estado" in result:
-        return f"Arandelas {result['estado']} ({result['origem']})."
+        return f"{result['dispositivo']}: {result['estado']} ({result['origem']})."
+    if "modo" in result:
+        return "Modo Dormir ativo por até 5 minutos." if result["modo"] == "dormir" else "Modo Normal ativo."
     if "alerta" in result:
         return (f"Alerta de {result['alerta']} configurado para {result['limite']:g} {result['unidade']}. "
                 "Avisarei quando a leitura subir de abaixo do limite até ele ou mais.")
@@ -637,16 +688,23 @@ def handle_command(number, text):
     if command == "sim":
         pending = PENDING.pop(number, None)
         if pending and pending[0] >= time.monotonic():
-            result = change_light(pending[1], pending[2])
-            LOG.info("Remetente=%s confirmou ação=%s resultado=%s", number[-4:], pending[1], result)
+            result = change_device(*pending[1:])
+            LOG.info("Remetente=%s confirmou dispositivo=%s ação=%s resultado=%s",
+                     number[-4:], pending[1], pending[2], result)
             return format_result(result)
         return "Não há uma confirmação pendente."
     if command == "não":
         PENDING.pop(number, None)
         return "Pedido cancelado."
-    direct_action = re.fullmatch(r"/(ligar|desligar) arandelas", command)
+    direct_action = re.fullmatch(r"/(ligar|desligar)\s+(.+)", command)
     if direct_action:
-        return format_result(request_control(number, "arandelas", direct_action[1]))
+        device = {"luz": "arandelas", "ar": "ar_condicionado", "ar-condicionado": "ar_condicionado",
+                  "ar condicionado": "ar_condicionado", "bomba d’água": "bomba",
+                  "bomba d'água": "bomba", "bomba de água": "bomba"}.get(direct_action[2], direct_action[2])
+        return format_result(request_control(number, device, direct_action[1]))
+    direct_mode = re.fullmatch(r"/modo\s+(dormir|normal)", command)
+    if direct_mode:
+        return format_result(set_mode(number, direct_mode[1]))
     if command.startswith("/alerta"):
         direct_alert = re.fullmatch(r"/alerta (temperatura|luz|luminosidade) (\d{1,6})", command)
         if not direct_alert:
@@ -667,7 +725,9 @@ def handle_command(number, text):
                 return "A Groq atingiu o limite de uso. Use /temperatura, /umidade, /luz ou /ligar arandelas enquanto isso."
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
             LOG.error("Groq indisponível: %s", type(error).__name__)
-    return "Comandos disponíveis: /temperatura, /umidade, /luz, /ligar arandelas e /desligar arandelas."
+    return ("Comandos disponíveis: /temperatura, /umidade, /luz, /ligar luz, /ligar ar-condicionado, "
+            "/ligar ventilador, /ligar bomba, /ligar umidificador e /modo dormir ou /modo normal. "
+            "Use /desligar com os mesmos dispositivos.")
 
 
 def run_commands():

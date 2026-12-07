@@ -80,11 +80,22 @@ def test_webhook_and_agent():
             require("limite" in app.handle_command(number, "Está quente?"), "Falha de cota explicada")
             require("°C" in app.handle_command(number, "/temperatura"), "Comando direto funciona sem Groq")
             require(api.call_count == 1, "Fallback não consome outra requisição")
-        with patch.object(app, "PHYSICAL", True), patch.object(app, "change_light") as act:
+        with patch.object(app, "PHYSICAL", True), patch.object(app, "change_device") as act:
             require("confirmacao" in app.request_control(number, "arandelas", "ligar"), "Confirmação")
             require(not act.called, "Sem acionamento antes de SIM")
-            require("erro" in app.request_control(number, "bomba", "ligar"), "Bloqueio de dispositivo")
+            require("erro" in app.request_control(number, "tomada", "ligar"), "Bloqueio de dispositivo")
             app.PENDING.clear()
+        with patch.object(app, "PHYSICAL", False), patch.object(
+            app, "request_mqtt_confirmation", side_effect=["on", "on", "on", "off"],
+        ) as confirm:
+            require("Ventilador: ON" in app.handle_command(number, "/ligar ventilador"), "Ventilador simulado")
+            require("Ar-condicionado: ON" in app.handle_command(number, "/ligar ar-condicionado"), "Ar simulado")
+            require("Responda SIM" in app.handle_command(number, "/ligar bomba"), "Bomba pede confirmação")
+            require(confirm.call_count == 2, "Bomba ainda não recebeu comando")
+            require("Bomba d’água: ON" in app.handle_command(number, "SIM"), "Bomba confirmou")
+            require(confirm.call_args.args[0] == app.DEVICES["bomba"][3], "Confirmação aciona só a bomba")
+            require("Modo Normal" in app.handle_command(number, "/modo normal"), "Comando de modo")
+            require(confirm.call_args.args[0] == app.MODE_COMMAND, "Modo solicitado ao Home Assistant")
     print("OK: webhook, remetentes, ferramenta Groq simulada, fallback HTTP 429 e confirmação")
 
 

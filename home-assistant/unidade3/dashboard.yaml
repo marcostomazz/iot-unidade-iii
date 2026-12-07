@@ -32,3 +32,60 @@ views:
           - input_boolean.unidade3_ponte_fisica
           - input_text.unidade3_entidade_arandelas
           - input_text.unidade3_entidade_lux
+  - title: Dispositivos e modos
+    path: dispositivos
+    icon: mdi:toggle-switch-outline
+    cards:
+      - type: entities
+        title: Dispositivos simulados
+        show_header_toggle: false
+        entities:
+          - entity: switch.unidade3_arandelas_simuladas
+            name: Luz das arandelas
+            icon: mdi:outdoor-lamp
+          - entity: switch.unidade3_ar_condicionado_simulado
+            name: Ar-condicionado
+            icon: mdi:air-conditioner
+          - entity: switch.unidade3_ventilador_simulado
+            name: Ventilador
+            icon: mdi:fan
+          - entity: switch.unidade3_umidificador_simulado
+            name: Umidificador
+            icon: mdi:air-humidifier
+      - type: horizontal-stack
+        cards:
+          - type: button
+            entity: switch.unidade3_bomba_simulada
+            name: Ligar bomba simulada
+            icon: mdi:pump
+            show_state: true
+            tap_action:
+              action: perform-action
+              perform_action: switch.turn_on
+              target:
+                entity_id: switch.unidade3_bomba_simulada
+              confirmation:
+                text: Ligar a bomba simulada por até cinco minutos?
+          - type: button
+            name: Desligar bomba
+            icon: mdi:pump-off
+            tap_action:
+              action: perform-action
+              perform_action: switch.turn_off
+              target:
+                entity_id: switch.unidade3_bomba_simulada
+      - type: entities
+        title: Modo Dormir
+        show_header_toggle: false
+        entities:
+          - input_boolean.unidade3_modo_dormir
+          - timer.unidade3_sessao_dormir
+          - entity: select.unidade3_cenario
+            name: Cenário de teste
+          - entity: sensor.unidade3_umidade
+            name: Umidade simulada
+      - type: markdown
+        content: >
+          Ao ativar o Modo Dormir, a luz, o ventilador e a bomba simulados são desligados.
+          O ar-condicionado liga se estiver desligado. O umidificador liga abaixo de 40%
+          e desliga a partir de 45%. A sessão de demonstração dura até 5 minutos.

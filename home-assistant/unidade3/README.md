@@ -44,6 +44,19 @@ Se a Uazapi entregar um identificador `@lid` sem o número alternativo do remete
 
 Com o WhatsApp ativo, o bot também verifica as mensagens recentes das conversas dos números autorizados. Um webhook autenticado com metadados incompletos antecipa essa verificação. O filtro de horário evita executar mensagens antigas ao iniciar o serviço, e a mesma deduplicação vale para o webhook e a consulta à Uazapi.
 
+## Controlar dispositivos e demonstrar o Modo Dormir
+
+Na aba [Dispositivos e modos](http://127.0.0.1:8123/unidade-iii/dispositivos), controle as arandelas, o ar-condicionado, o ventilador, a bomba d’água e o umidificador simulados. Cada acionamento dura até cinco minutos. O botão que liga a bomba pede confirmação no painel. No WhatsApp, envie `/ligar bomba` e responda `SIM` em até 60 segundos. Para cancelar, responda `NÃO` ou peça `/desligar bomba`.
+
+No WhatsApp, aceitamos `/ligar luz`, `/ligar ar-condicionado`, `/ligar ventilador`, `/ligar bomba` e `/ligar umidificador`. Use `/desligar` com os mesmos nomes. A Groq pode interpretar pedidos como “Ligue o ventilador por dois minutos”. O modo pode ser escolhido pelo botão no painel ou por `/modo dormir` e `/modo normal`.
+
+1. Acenda a luz simulada e ligue o ventilador. Deixe o ar-condicionado desligado.
+2. Ative o **Modo Dormir**. Observe a luz, o ventilador e a bomba desligarem e o ar-condicionado ligar se estiver desligado.
+3. Selecione **Ar seco** no cartão do modo. A sequência simulada de 39%, 34% e 47% liga o umidificador abaixo de 40% e o desliga a partir de 45%. Entre esses valores, o estado é preservado para evitar comutações repetidas.
+4. Encerre pelo **Modo Normal** ou aguarde os cinco minutos da demonstração. O umidificador desliga e o ar-condicionado também desliga se foi ligado pelo modo. Os dispositivos desligados ao entrar no modo permanecem desligados. Um ar-condicionado já ligado mantém seu próprio tempo de acionamento.
+
+As regras do modo são executadas pelo Home Assistant e atuam sobre os dispositivos simulados. O Modo Dormir atende à opção de criatividade **cenários por contexto** e pode ser demonstrado no painel mesmo sem a Groq.
+
 ## Ligar os aparelhos reais
 
 - **NEO Avant.** A fabricante confirma compatibilidade da linha com Tuya Smart e Smart Life. Verifique se o interruptor é Wi-Fi ou se depende de um hub Zigbee. Se puder acessá-lo em uma conta Tuya Smart ou Smart Life, conecte a conta ao Home Assistant pela integração **Tuya** e confirme liga, desliga e retorno do estado no painel. A compatibilidade do modelo e a migração a partir do app NEO precisam de teste. Caso seja necessário parear novamente, combine com quem usa as luzes antes.
@@ -52,8 +65,8 @@ Com o WhatsApp ativo, o bot também verifica as mensagens recentes das conversas
 
 ## Arquitetura e segurança
 
-- **Sensor → MQTT → Home Assistant.** Dados em `unidade3/clima/estado`. O HA publica alertas fixos em `unidade3/clima/alerta`. O acionamento usa tópicos específicos das arandelas.
-- **WhatsApp ↔ Uazapi ↔ bot ↔ MQTT ↔ agente.** Entradas circulam por `bot/entrada`, respostas por `bot/saida`. O SQLite guarda o histórico de leituras simuladas e IDs processados. O agente oferece `ler_sensor`, `consultar_historico` e `controlar_dispositivo`.
+- **Sensor → MQTT → Home Assistant.** Dados em `unidade3/clima/estado`. O HA publica alertas fixos em `unidade3/clima/alerta`. O acionamento usa um tópico por dispositivo e a seleção do modo usa `unidade3/modo/comando`.
+- **WhatsApp ↔ Uazapi ↔ bot ↔ MQTT ↔ agente.** Entradas circulam por `bot/entrada`, respostas por `bot/saida`. O SQLite guarda o histórico de leituras simuladas e IDs processados. O agente oferece `ler_sensor`, `consultar_historico`, `controlar_dispositivo`, `definir_alerta` e `ativar_modo`.
 - O agente limita oito comandos por minuto por número autorizado, valida ferramentas, limita a duração dos acionamentos e registra os pedidos e resultados nos logs locais. Em modo físico, exige confirmação do mesmo remetente. O alerta usa uma fila de saída independente da Groq.
 - O Home Assistant repassa a última leitura de luz em um tópico MQTT retido, com horário da publicação. Ao reconectar, o bot aceita a leitura retida recente e descarta publicações com dois minutos ou mais.
 - A regra de 30 °C, o MQTT, o dashboard e o atuador simulado passaram pelo teste integrado. A Uazapi confirmou a entrega do alerta de 30 °C, da resposta a `/temperatura`, dos 164 lux em um `/luz` recuperado e do resumo Groq para a pergunta de umidade recuperada. O Galaxy A53, registrado como Samsung Bot, também enviou 25 lx ao painel. O interruptor NEO Avant depende de pareamento e teste local.
