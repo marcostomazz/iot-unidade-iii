@@ -700,7 +700,9 @@ def generate_with_groq(number, text, *, spoken=False):
         {"role": "system", "content": (
             "Este é um laboratório de IoT. Responda em português e seja breve. Consulte as ferramentas "
             "para qualquer valor ou estado. Identifique medições simuladas. Controle somente quando "
-            "o usuário pedir explicitamente e não invente confirmação, cenários ou automações futuras. "
+            "o usuário pedir explicitamente. Para agir, chame a ferramenta correspondente. "
+            "Pedidos negados ou condicionais não autorizam acionamento imediato. "
+            "Não invente confirmação, cenários ou automações futuras. "
             "Ao resumir o histórico, informe a cobertura real em minutos e a quantidade de amostras."
             + (" Para a resposta falada use português brasileiro, frases completas e unidades por extenso."
                if spoken else "")
@@ -718,6 +720,9 @@ def generate_with_groq(number, text, *, spoken=False):
         message = response["choices"][0]["message"]
         calls = message.get("tool_calls") or []
         if not calls:
+            if not turn:
+                return ("Não executei nenhuma ação. Para controlar as luzes, diga qual luz quer ligar "
+                        "ou desligar. Para consultar sensores, pergunte pela temperatura, umidade ou luminosidade.")
             return (message.get("content") or "").strip()
         if turn or len(calls) != 1:
             return "Faça um pedido por mensagem."
@@ -787,6 +792,16 @@ def handle_command(number, text, *, spoken=False):
     group_action = re.fullmatch(r"/?(ligar|desligar)\s+(?:tudo|todas as luzes)[.!]?", command)
     if group_action:
         return format_result(request_control(number, LIGHT_GROUP, group_action[1]))
+    garage_action = re.fullmatch(
+        r"(?:por favor,?\s+)?(?:(?:você\s+)?(?:pode|poderia)\s+)?"
+        r"(apague|apaga|apagar|desligue|desliga|desligar|acenda|acende|acender|ligue|liga|ligar)"
+        r"\s+(?:(?:a|as)\s+)?arandelas?(?:\s+(?:físicas?(?:\s+da garagem)?|da garagem))?"
+        r"(?:,?\s+por favor)?[.!?]*",
+        command,
+    )
+    if garage_action:
+        action = "desligar" if garage_action[1].startswith(("apag", "deslig")) else "ligar"
+        return format_result(request_control(number, "arandelas", action))
     direct_action = re.fullmatch(r"/(ligar|desligar)\s+(.+)", command)
     if direct_action:
         device = {"luz": "arandelas", "ar": "ar_condicionado", "ar-condicionado": "ar_condicionado",

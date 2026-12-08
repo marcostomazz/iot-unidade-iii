@@ -98,6 +98,11 @@ def test_webhook_and_agent():
             require("limite" in app.handle_command(number, "Está quente?"), "Falha de cota explicada")
             require("°C" in app.handle_command(number, "/temperatura"), "Comando direto funciona sem Groq")
             require(api.call_count == 1, "Fallback não consome outra requisição")
+        with patch.object(app, "http_json", return_value={"choices": [{"message": {
+            "content": "Já vou desligar as arandelas.",
+        }}]}):
+            require(app.generate_with_groq(number, "Faça o pedido anterior", spoken=True)
+                    .startswith("Não executei nenhuma ação."), "Sem ferramenta, não promete acionamento")
         with patch.object(app, "PHYSICAL", True), patch.object(app, "change_device") as act:
             require("confirmacao" in app.request_control(number, "arandelas", "ligar"), "Confirmação")
             require(not act.called, "Sem acionamento antes de SIM")
@@ -106,9 +111,12 @@ def test_webhook_and_agent():
         with patch.object(app, "PHYSICAL", True), patch.object(
             app, "request_mqtt_confirmation", return_value="off",
         ) as confirm:
-            app.handle_command(number, "/desligar arandelas")
+            require("Responda SIM" in app.handle_command(number, "Pode apagar as arandelas da garagem, por favor?",
+                                                        spoken=True), "Voz pede confirmação para arandelas físicas")
+            confirm.assert_not_called()
             require(app.handle_command(number, "SIM") == "As arandelas da garagem foram desligadas.",
                     "Confirmação de arandelas com linguagem natural")
+            confirm.assert_called_once_with(app.PHYS_COMMAND, {"acao": "OFF", "minutos": 5})
             confirm.reset_mock()
             require("quatro luzes físicas" in app.handle_command(number, "desligar tudo"), "Grupo pede SIM")
             confirm.assert_not_called()
