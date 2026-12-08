@@ -90,6 +90,10 @@ def test_webhook_and_agent():
         with patch.object(app, "PHYSICAL", True), patch.object(
             app, "request_mqtt_confirmation", return_value="off",
         ) as confirm:
+            app.handle_command(number, "/desligar arandelas")
+            require(app.handle_command(number, "SIM") == "As arandelas da garagem foram desligadas.",
+                    "Confirmação de arandelas com linguagem natural")
+            confirm.reset_mock()
             require("quatro luzes físicas" in app.handle_command(number, "desligar tudo"), "Grupo pede SIM")
             confirm.assert_not_called()
             require("quatro luzes da área estão desligadas" in app.handle_command(number, "SIM"),

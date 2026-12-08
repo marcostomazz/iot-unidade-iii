@@ -709,6 +709,10 @@ def format_result(result):
         return (f"As quatro luzes da área estão ligadas por até {result['minutos']} minutos."
                 if result["grupo_ligado"] else "As quatro luzes da área estão desligadas.")
     if "estado" in result:
+        if result["dispositivo"] == "Arandelas" and result["origem"] == "interruptor físico":
+            return "As arandelas da garagem foram ligadas." if result["estado"] == "ON" else (
+                "As arandelas da garagem foram desligadas."
+            )
         return f"{result['dispositivo']}: {result['estado']} ({result['origem']})."
     if "modo" in result:
         return "Modo Dormir ativo por até 5 minutos." if result["modo"] == "dormir" else "Modo Normal ativo."
