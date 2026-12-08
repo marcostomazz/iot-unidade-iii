@@ -64,6 +64,7 @@ DEVICES = {
                      ROOT + "dispositivos/umidificador/estado", ROOT + "dispositivos/umidificador/comando"),
 }
 DEVICE_COMMANDS = {command: name for name, (_, _, _, command) in DEVICES.items()}
+LIGHT_GROUP = "luzes_area"
 MODE_COMMAND = ROOT + "modo/comando"
 MODE_ACK = ROOT + "modo/confirmacao"
 PHYS_COMMAND = ROOT + "arandelas/fisicas/comando"
@@ -555,12 +556,21 @@ def request_mqtt_confirmation(topic, payload):
 
 def change_device(device, action, minutes):
     turn_on = action == "ligar"
-    name, _, _, command = DEVICES[device]
-    physical = PHYSICAL and device == "arandelas"
-    result = request_mqtt_confirmation(PHYS_COMMAND if physical else command,
-                                       {"acao": "ON" if turn_on else "OFF", "minutos": minutes})
+    group = device == LIGHT_GROUP
+    physical = PHYSICAL and (group or device == "arandelas")
+    if group and not physical:
+        return {"erro": "O controle das quatro luzes físicas está desativado."}
+    name, command = ("As quatro luzes da área", PHYS_COMMAND) if group else (DEVICES[device][0], DEVICES[device][3])
+    payload = {"acao": "ON" if turn_on else "OFF", "minutos": minutes}
+    if group:
+        payload["grupo"] = True
+    result = request_mqtt_confirmation(PHYS_COMMAND if physical else command, payload)
     if result != ("on" if turn_on else "off"):
+        if group:
+            return {"erro": "O Home Assistant não confirmou o estado dos quatro canais. Confira as luzes no painel."}
         return {"erro": f"Não foi possível confirmar o estado de {name}."}
+    if group:
+        return {"grupo_ligado": turn_on, "minutos": minutes}
     return {"dispositivo": name, "estado": "ON" if turn_on else "OFF",
             "origem": "interruptor físico" if physical else "simulação"}
 
@@ -588,13 +598,17 @@ def configure_alert(number, sensor, limit):
 
 
 def request_control(number, device, action, minutes=MAX_MINUTES):
-    if number not in ALLOWED or not isinstance(device, str) or device not in DEVICES or action not in {"ligar", "desligar"}:
+    if (number not in ALLOWED or not isinstance(device, str) or device not in (*DEVICES, LIGHT_GROUP)
+            or action not in {"ligar", "desligar"}):
         return {"erro": "Dispositivo ou ação fora da lista autorizada."}
     if type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
         return {"erro": f"Use um tempo de 1 a {MAX_MINUTES} minutos."}
-    if (PHYSICAL and device == "arandelas") or (device == "bomba" and action == "ligar"):
+    if device == LIGHT_GROUP and not PHYSICAL:
+        return {"erro": "O controle das quatro luzes físicas está desativado."}
+    if (PHYSICAL and device in ("arandelas", LIGHT_GROUP)) or (device == "bomba" and action == "ligar"):
         PENDING[number] = (time.monotonic() + 60, device, action, minutes)
-        target = "as arandelas físicas" if device == "arandelas" else "a bomba d’água simulada"
+        target = {"arandelas": "as arandelas físicas", LIGHT_GROUP: "as quatro luzes físicas da área",
+                  "bomba": "a bomba d’água simulada"}[device]
         return {"confirmacao": f"Confirma {action} {target}? Responda SIM em até 60 segundos."}
     if action == "desligar" and device == "bomba" and PENDING.get(number, (None, None))[1] == "bomba":
         PENDING.pop(number, None)
@@ -617,8 +631,8 @@ TOOLS = [
     declaration("consultar_historico", "Resume medições simuladas em até 24 horas.",
                 {"sensor": tool_enum(*SENSORS), "horas": {"type": "integer"}}, ["sensor", "horas"]),
     declaration("controlar_dispositivo", "Liga ou desliga luz (arandelas), ar-condicionado, "
-                "ventilador, bomba d’água ou umidificador.",
-                {"dispositivo": tool_enum(*DEVICES), "acao": tool_enum("ligar", "desligar"),
+                "ventilador, bomba d’água ou umidificador. Use luzes_area para as quatro luzes físicas juntas.",
+                {"dispositivo": tool_enum(*DEVICES, LIGHT_GROUP), "acao": tool_enum("ligar", "desligar"),
                  "minutos": {"type": "integer"}}, ["dispositivo", "acao"]),
     declaration("ativar_modo", "Ativa o Modo Dormir ou retorna ao modo normal quando solicitado.",
                 {"modo": tool_enum("dormir", "normal")}, ["modo"]),
@@ -691,6 +705,9 @@ def format_result(result):
         return result["erro"]
     if "confirmacao" in result:
         return result["confirmacao"]
+    if "grupo_ligado" in result:
+        return (f"As quatro luzes da área estão ligadas por até {result['minutos']} minutos."
+                if result["grupo_ligado"] else "As quatro luzes da área estão desligadas.")
     if "estado" in result:
         return f"{result['dispositivo']}: {result['estado']} ({result['origem']})."
     if "modo" in result:
@@ -726,6 +743,9 @@ def handle_command(number, text, *, spoken=False):
     if command == "não":
         PENDING.pop(number, None)
         return "Pedido cancelado."
+    group_action = re.fullmatch(r"/?(ligar|desligar)\s+(?:tudo|todas as luzes)[.!]?", command)
+    if group_action:
+        return format_result(request_control(number, LIGHT_GROUP, group_action[1]))
     direct_action = re.fullmatch(r"/(ligar|desligar)\s+(.+)", command)
     if direct_action:
         device = {"luz": "arandelas", "ar": "ar_condicionado", "ar-condicionado": "ar_condicionado",

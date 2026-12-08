@@ -87,6 +87,14 @@ def test_webhook_and_agent():
             require(not act.called, "Sem acionamento antes de SIM")
             require("erro" in app.request_control(number, "tomada", "ligar"), "Bloqueio de dispositivo")
             app.PENDING.clear()
+        with patch.object(app, "PHYSICAL", True), patch.object(
+            app, "request_mqtt_confirmation", return_value="off",
+        ) as confirm:
+            require("quatro luzes físicas" in app.handle_command(number, "desligar tudo"), "Grupo pede SIM")
+            confirm.assert_not_called()
+            require("quatro luzes da área estão desligadas" in app.handle_command(number, "SIM"),
+                    "Grupo confirma o estado das quatro luzes")
+            confirm.assert_called_once_with(app.PHYS_COMMAND, {"acao": "OFF", "minutos": 5, "grupo": True})
         with patch.object(app, "PHYSICAL", False), patch.object(
             app, "request_mqtt_confirmation", side_effect=["on", "on", "on", "off"],
         ) as confirm:

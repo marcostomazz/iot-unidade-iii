@@ -2,6 +2,9 @@ input_text:
   unidade3_entidade_arandelas:
     name: Entidade física das arandelas
     max: 100
+  unidade3_entidades_leds:
+    name: Entidades dos três LEDs da área
+    max: 255
   unidade3_entidade_lux:
     name: Entidade de luminosidade do celular
     max: 100
@@ -44,6 +47,9 @@ timer:
   unidade3_arandelas:
     name: Tempo das arandelas
     restore: true
+  unidade3_leds_area:
+    name: Tempo dos LEDs da área
+    restore: true
   unidade3_sessao_dormir:
     name: Sessão do Modo Dormir
     duration: "00:05:00"
@@ -63,6 +69,24 @@ template:
         default_entity_id: sensor.unidade3_estado_das_arandelas
         availability: "{{ states(states('input_text.unidade3_entidade_arandelas')) in ['on', 'off'] }}"
         state: "{{ 'Ligadas' if is_state(states('input_text.unidade3_entidade_arandelas'), 'on') else 'Desligadas' }}"
+
+script:
+  unidade3_ligar_luzes_area:
+    alias: Ligar as quatro luzes da área
+    sequence:
+      - action: mqtt.publish
+        data:
+          topic: unidade3/arandelas/fisicas/comando
+          qos: 1
+          payload: "{{ {'acao': 'ON', 'grupo': true, 'minutos': 5, 'id': now().isoformat()} | to_json }}"
+  unidade3_desligar_luzes_area:
+    alias: Desligar as quatro luzes da área
+    sequence:
+      - action: mqtt.publish
+        data:
+          topic: unidade3/arandelas/fisicas/comando
+          qos: 1
+          payload: "{{ {'acao': 'OFF', 'grupo': true, 'minutos': 5, 'id': now().isoformat()} | to_json }}"
 
 automation:
   - id: unidade3_modo_por_mqtt
@@ -280,7 +304,7 @@ automation:
                 'timestamp': as_timestamp(now())} | to_json }}
 
   - id: unidade3_arandelas_fisicas
-    alias: "Unidade III | Acionar arandelas pelo MQTT"
+    alias: "Unidade III | Acionar luzes físicas pelo MQTT"
     triggers:
       - trigger: mqtt
         topic: unidade3/arandelas/fisicas/comando
@@ -293,29 +317,37 @@ automation:
           {{ trigger.payload_json.acao in ['ON', 'OFF']
              and 1 <= trigger.payload_json.minutos | int(0) <= 5 }}
     variables:
-      entidade: "{{ states('input_text.unidade3_entidade_arandelas') }}"
+      grupo: "{{ trigger.payload_json.grupo | default(false) == true }}"
+      arandela: "{{ states('input_text.unidade3_entidade_arandelas') }}"
+      leds: "{{ states('input_text.unidade3_entidades_leds').split(',') | map('trim') | list }}"
+      entidades: "{{ [arandela] + leds if grupo else [arandela] }}"
+      temporizadores: "{{ ['timer.unidade3_arandelas', 'timer.unidade3_leds_area'] if grupo else ['timer.unidade3_arandelas'] }}"
       solicitado: "{{ 'on' if trigger.payload_json.acao == 'ON' else 'off' }}"
     actions:
       - condition: template
-        value_template: "{{ entidade.split('.')[0] in ['switch', 'light'] and states(entidade) in ['on', 'off'] }}"
+        value_template: >
+          {{ entidades | unique | list | length == (4 if grupo else 1) and
+             entidades | reject('match', '^(switch|light)[.][a-z0-9_]+$') | list | length == 0 and
+             (solicitado == 'off' or expand(entidades) | selectattr('state', 'in', ['on', 'off']) | list | length == entidades | length) }}
       - if: "{{ solicitado == 'on' }}"
         then:
           - action: timer.start
             target:
-              entity_id: timer.unidade3_arandelas
+              entity_id: "{{ temporizadores }}"
             data:
               duration: "{{ '00:%02d:00' | format(trigger.payload_json.minutos | int) }}"
       - action: "{{ 'homeassistant.turn_on' if solicitado == 'on' else 'homeassistant.turn_off' }}"
         target:
-          entity_id: "{{ entidade }}"
-      - wait_template: "{{ is_state(entidade, solicitado) }}"
+          entity_id: "{{ entidades }}"
+        continue_on_error: true
+      - wait_template: "{{ expand(entidades) | selectattr('state', 'eq', solicitado) | list | length == entidades | length }}"
         timeout: "00:00:08"
         continue_on_timeout: false
       - if: "{{ solicitado == 'off' }}"
         then:
           - action: timer.cancel
             target:
-              entity_id: timer.unidade3_arandelas
+              entity_id: "{{ temporizadores }}"
       - action: mqtt.publish
         data:
           topic: unidade3/arandelas/fisicas/confirmacao
@@ -340,3 +372,20 @@ automation:
       - action: homeassistant.turn_off
         target:
           entity_id: "{{ entidade }}"
+
+  - id: unidade3_leds_area_expiracao
+    alias: "Unidade III | Encerrar tempo dos LEDs da área"
+    triggers:
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.unidade3_leds_area
+    variables:
+      leds: "{{ states('input_text.unidade3_entidades_leds').split(',') | map('trim') | select('match', '^(switch|light)[.][a-z0-9_]+$') | list }}"
+    conditions:
+      - condition: template
+        value_template: "{{ leds | length == 3 }}"
+    actions:
+      - action: homeassistant.turn_off
+        target:
+          entity_id: "{{ leds }}"

@@ -32,6 +32,31 @@ views:
           - input_boolean.unidade3_ponte_fisica
           - input_text.unidade3_entidade_arandelas
           - input_text.unidade3_entidade_lux
+      - type: entities
+        title: Quatro luzes físicas da área
+        show_header_toggle: false
+        entities:
+          - input_text.unidade3_entidades_leds
+          - timer.unidade3_arandelas
+          - timer.unidade3_leds_area
+      - type: horizontal-stack
+        cards:
+          - type: button
+            name: Ligar as quatro luzes
+            icon: mdi:lightbulb-group
+            tap_action:
+              action: perform-action
+              perform_action: script.unidade3_ligar_luzes_area
+              confirmation:
+                text: Ligar as quatro luzes da área por até cinco minutos?
+          - type: button
+            name: Desligar as quatro luzes
+            icon: mdi:lightbulb-group-off
+            tap_action:
+              action: perform-action
+              perform_action: script.unidade3_desligar_luzes_area
+              confirmation:
+                text: Desligar as quatro luzes da área?
   - title: Dispositivos e modos
     path: dispositivos
     icon: mdi:toggle-switch-outline
