@@ -57,6 +57,18 @@ def test_webhook_and_agent():
         require(app.parse_event({**payload, "message": {**message, "sender": "987654321@lid"}})[0] == 204,
                 "LID desconhecido deve ser ignorado")
         now = int(time.time() * 1_000)
+        known_chat = "123456789@lid"
+        early = {**message, "sender": "987654321@lid", "chatid": known_chat,
+                 "messageTimestamp": now, "messageid": "wa-id"}
+        with patch.object(app, "AUTHORIZED_CHAT_JIDS", {known_chat: number}):
+            require(app.parse_event({**payload, "message": early}, webhook=True)[1]["id"] == "wa-id",
+                    "Webhook recente em conversa privada confirmada pela Uazapi")
+            require(app.parse_event({**payload, "message": {**early, "sender": "5511888888888@s.whatsapp.net"}},
+                                    webhook=True)[0] == 204, "Chat conhecido não autoriza telefone diferente")
+            require(app.parse_event({**payload, "message": {**early, "isGroup": True}}, webhook=True)[0] == 204,
+                    "Chat conhecido não autoriza mensagens de grupo")
+            require(app.parse_event({**payload, "message": {**early, "messageTimestamp": now - 180_000}},
+                                    webhook=True)[0] == 204, "Webhook antigo não usa a autorização por chat")
         recent = {**message, "messageTimestamp": now}
         with patch.object(app, "http_json", return_value={"messages": [
             {**recent, "id": "outbound", "fromMe": True},

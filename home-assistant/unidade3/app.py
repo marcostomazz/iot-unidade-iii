@@ -44,6 +44,7 @@ LID_ALIASES = {
     for lid, separator, number in [pair.strip().partition(":")]
     if separator and re.fullmatch(r"[0-9]+@lid", lid) and number in ALLOWED
 }
+AUTHORIZED_CHAT_JIDS = {}
 ALERT = os.getenv("ALERT_NUMBER", "").strip() or next(iter(sorted(ALLOWED)), "")
 
 ROOT = "unidade3/"
@@ -306,7 +307,7 @@ def answer(number, text, source="resposta", *, spoken=False):
     publish(BOT_OUT, {"number": number, "text": text, "origem": source, "spoken": spoken})
 
 
-def parse_event(payload):
+def parse_event(payload, *, webhook=False):
     token = payload.get("token")
     if not TOKEN or not isinstance(token, str) or not hmac.compare_digest(TOKEN, token):
         return 403, None
@@ -326,8 +327,17 @@ def parse_event(payload):
         # Uazapi pode incluir o JID telefônico alternativo em eventos com LID.
         alternate = message.get("sender_pn", "")
         if isinstance(alternate, str):
-            direct = re.fullmatch(r"([1-9][0-9]{7,14})@s\.whatsapp\.net", alternate)
+            direct = re.fullmatch(r"([1-9][0-9]{7,14})(?:@s\.whatsapp\.net)?", alternate)
         number = direct[1] if direct else LID_ALIASES.get(sender)
+        if number is None and webhook:
+            # Use o chat confirmado pela API apenas em eventos privados e recentes.
+            chatid = message.get("chatid")
+            timestamp = message.get("messageTimestamp")
+            message_id = message.get("messageid")
+            if (isinstance(chatid, str) and type(timestamp) is int
+                    and -5_000 <= time.time() * 1_000 - timestamp <= 120_000
+                    and isinstance(message_id, str) and 0 < len(message_id) <= 256):
+                number = AUTHORIZED_CHAT_JIDS.get(chatid)
     text = message.get("text")
     message_id = message.get("messageid") or message.get("id")
     if number not in ALLOWED or not isinstance(message_id, str) or not 0 < len(message_id) <= 256:
@@ -432,10 +442,14 @@ def reconcile_inbox():
                 if number not in chat_ids:
                     chat = http_json(UAZ_URL + "/chat/details", {"number": number, "preview": False},
                                      {"token": TOKEN})
-                    chat_id = chat.get("wa_chatid") or chat.get("wa_chatlid")
-                    if not isinstance(chat_id, str) or not re.fullmatch(r"[0-9]+@(lid|s\.whatsapp\.net)", chat_id):
+                    identifiers = [jid for key in ("wa_chatid", "wa_chatlid")
+                                   if isinstance(jid := chat.get(key), str)
+                                   and re.fullmatch(r"[0-9]+@(lid|s\.whatsapp\.net)", jid)]
+                    if not identifiers:
                         continue
-                    chat_ids[number] = chat_id
+                    chat_ids[number] = identifiers[0]
+                    for jid in identifiers:
+                        AUTHORIZED_CHAT_JIDS[jid] = number
                 for timestamp, event in recent_inbox_messages(number, chat_ids[number], cutoff):
                     if event["id"] not in queued:
                         JOBS.put_nowait((BOT_IN, {**event, "via": "consulta_uazapi"}))
@@ -443,6 +457,8 @@ def reconcile_inbox():
             except urllib.error.HTTPError as error:
                 if error.code == 404:
                     chat_ids.pop(number, None)
+                    for jid in [jid for jid, target in AUTHORIZED_CHAT_JIDS.items() if target == number]:
+                        AUTHORIZED_CHAT_JIDS.pop(jid, None)
                 elif error.code == 429:
                     retry_after = (error.headers or {}).get("Retry-After", "")
                     delay = max(15, int(retry_after)) if retry_after.isdecimal() else 30
@@ -490,9 +506,18 @@ class Webhook(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             if not isinstance(payload, dict):
                 raise ValueError("payload")
-            status, event = parse_event(payload)
+            status, event = parse_event(payload, webhook=True)
             if status == 204 and (candidate := lookup_candidate(payload)):
-                LOG.info("Webhook: verificando evento incompleto no registro da Uazapi")
+                message = payload["message"]
+                kind = message.get("messageType")
+                kind = kind if isinstance(kind, str) and re.fullmatch(r"[A-Za-z]{1,40}", kind) else "-"
+                sender = message.get("sender")
+                chatid = message.get("chatid")
+                LOG.info("Webhook incompleto: tipo=%s remetente_lid=%s conversa_autorizada=%s origem=%s grupo=%s conteúdo=%s",
+                         kind, isinstance(sender, str) and sender.endswith("@lid"),
+                         isinstance(chatid, str) and chatid in AUTHORIZED_CHAT_JIDS,
+                         type(message.get("fromMe")).__name__, type(message.get("isGroup")).__name__,
+                         type(message.get("content")).__name__)
                 if LIVE:
                     INBOX_WAKE.set()
                 else:
