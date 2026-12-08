@@ -30,7 +30,7 @@ WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL") or "whisper-large-v3-turbo"
 VOICE_ENABLED = os.getenv("WHATSAPP_VOICE_ENABLED", "").lower() == "true"
 ELEVEN_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 ELEVEN_VOICE = os.getenv("ELEVENLABS_VOICE_ID", "")
-ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL") or "eleven_v4"
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL") or "eleven_v4_turbo"
 UAZ_URL = os.getenv("UAZAPI_URL", "").rstrip("/")
 TOKEN = os.getenv("UAZAPI_TOKEN", "")
 LIVE = os.getenv("WHATSAPP_ENABLED", "false").lower() == "true"
@@ -423,6 +423,8 @@ def reconcile_inbox():
     chat_ids = {}
     queued = {}
     while True:
+        INBOX_WAKE.clear()
+        delay = 4
         cutoff = max(started_at, int(time.time() * 1_000) - 120_000)
         queued = {key: timestamp for key, timestamp in queued.items() if timestamp >= cutoff}
         for number in sorted(ALLOWED):
@@ -436,17 +438,24 @@ def reconcile_inbox():
                     chat_ids[number] = chat_id
                 for timestamp, event in recent_inbox_messages(number, chat_ids[number], cutoff):
                     if event["id"] not in queued:
-                        JOBS.put_nowait((BOT_IN, event))
+                        JOBS.put_nowait((BOT_IN, {**event, "via": "consulta_uazapi"}))
                         queued[event["id"]] = timestamp
             except urllib.error.HTTPError as error:
                 if error.code == 404:
                     chat_ids.pop(number, None)
+                elif error.code == 429:
+                    retry_after = (error.headers or {}).get("Retry-After", "")
+                    delay = max(15, int(retry_after)) if retry_after.isdecimal() else 30
+                    LOG.warning("Consulta Uazapi limitada, retomando em %s s", delay)
+                    break
                 else:
                     LOG.warning("Reconciliação da caixa de entrada: HTTP %s", error.code)
             except (OSError, ValueError, TypeError, AttributeError, queue.Full) as error:
                 LOG.warning("Reconciliação da caixa de entrada: %s", type(error).__name__)
-        INBOX_WAKE.wait(8)
-        INBOX_WAKE.clear()
+        if delay == 4:
+            INBOX_WAKE.wait(delay)
+        else:
+            time.sleep(delay)
 
 
 class Webhook(BaseHTTPRequestHandler):
@@ -490,7 +499,7 @@ class Webhook(BaseHTTPRequestHandler):
                     JOBS.put_nowait((BOT_IN, {"lookup": candidate}))
                 status = 202
             if event is not None:
-                delivery = publish(BOT_IN, event)
+                delivery = publish(BOT_IN, {**event, "via": "webhook"})
                 delivery.wait_for_publish(timeout=3)
                 if not delivery.is_published():
                     raise RuntimeError("MQTT não confirmou o recebimento")
@@ -790,7 +799,9 @@ def process_voice(number, audio_id):
         answer(number, "O atendimento por áudio ainda não está ativo. Pode mandar a pergunta por texto?")
         return
     try:
+        started = time.monotonic()
         audio, mime = voice.download(UAZ_URL, TOKEN, audio_id)
+        downloaded = time.monotonic()
         transcript = voice.transcribe(audio, mime, KEY, WHISPER_MODEL)
     except (OSError, ValueError, TypeError, AttributeError) as error:
         LOG.warning("Transcrição indisponível: %s HTTP=%s", type(error).__name__, getattr(error, "code", "-"))
@@ -798,7 +809,8 @@ def process_voice(number, audio_id):
         return
     if re.fullmatch(r"(sim|não)[.!?]*", transcript, flags=re.IGNORECASE):
         transcript = transcript.rstrip(".!?")
-    LOG.info("Remetente=%s áudio transcrito, caracteres=%s", number[-4:], len(transcript))
+    LOG.info("Remetente=%s áudio transcrito: download=%.2fs whisper=%.2fs",
+             number[-4:], downloaded - started, time.monotonic() - downloaded)
     answer(number, handle_command(number, transcript, spoken=True), spoken=True)
 
 
@@ -821,6 +833,8 @@ def run_commands():
                 LOG.info("Limite por minuto aplicado ao remetente=%s", number[-4:])
                 continue
             recent.append(now)
+            LOG.info("Pedido aceito via=%s formato=%s", job.get("via", "mqtt"),
+                     "áudio" if "audio_id" in job else "texto")
             if "audio_id" in job:
                 process_voice(number, job["audio_id"])
                 continue
@@ -853,14 +867,17 @@ def send_voice_or_text(job):
     number, text, source = job["number"], job["text"], job["origem"]
     if LIVE and VOICE_ENABLED and number in ALLOWED and ELEVEN_KEY and re.fullmatch(r"[A-Za-z0-9]+", ELEVEN_VOICE):
         try:
+            started = time.monotonic()
             audio = voice.synthesize(text, ELEVEN_KEY, ELEVEN_VOICE, ELEVEN_MODEL)
+            synthesized = time.monotonic()
             encoded = base64.b64encode(audio).decode("ascii")
             result = http_json(UAZ_URL + "/send/media",
                                {"number": number, "type": "audio", "file": "data:audio/mpeg;base64," + encoded},
                                {"token": TOKEN}, timeout=22)
             if not isinstance(result, dict) or result.get("error") or result.get("status") in {"error", "failed"}:
                 raise ValueError("A Uazapi recusou o áudio")
-            LOG.info("WhatsApp aceitou resposta de voz destinatário=%s", number[-4:])
+            LOG.info("WhatsApp aceitou resposta de voz destinatário=%s síntese=%.2fs envio=%.2fs",
+                     number[-4:], synthesized - started, time.monotonic() - synthesized)
             return
         except (OSError, ValueError, TypeError, AttributeError) as error:
             LOG.warning("Resposta de voz indisponível: %s HTTP=%s", type(error).__name__, getattr(error, "code", "-"))

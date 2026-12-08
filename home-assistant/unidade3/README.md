@@ -42,7 +42,9 @@ Os alertas saem quando uma leitura válida sobe de abaixo do limite até o limit
 
 Se a Uazapi entregar um identificador `@lid` sem o número alternativo do remetente, confirme a correspondência com o telefone autorizado na API da própria instância antes de preencher `WHATSAPP_LID_ALIASES` no `.env`. Use o formato `ID@lid:NUMERO`; mantenha os números dessa lista também em `ALLOWED_NUMBERS`.
 
-Com o WhatsApp ativo, o bot também verifica as mensagens recentes das conversas dos números autorizados. Um webhook autenticado com metadados incompletos antecipa essa verificação. O filtro de horário evita executar mensagens antigas ao iniciar o serviço, e a mesma deduplicação vale para o webhook e a consulta à Uazapi.
+Com o WhatsApp ativo, o bot também verifica as mensagens recentes das conversas dos números autorizados a cada quatro segundos. Um webhook autenticado com metadados incompletos antecipa essa verificação. O filtro de horário evita executar mensagens antigas ao iniciar o serviço, e a mesma deduplicação vale para o webhook e a consulta à Uazapi. Se a Uazapi limitar as consultas, o bot pausa a consulta periódica e continua aceitando webhooks.
+
+Se o túnel temporário da Cloudflare mudar de URL, valide o novo destino em `/health` e rode `registrar-webhook.ps1` com o novo `-WebhookUrl` e a opção `-RenovarTunelTemporario`. Essa opção substitui o destino temporário anterior do projeto quando há somente um.
 
 ## Conversar por voz no WhatsApp
 
@@ -53,7 +55,7 @@ Uma mensagem de áudio de um número autorizado é baixada pela Uazapi. A Groq t
 3. Execute `docker compose -f home-assistant/compose.yaml -f home-assistant/compose.unidade3.yaml up -d --no-deps --force-recreate unidade3`.
 4. Do WhatsApp autorizado, grave “Qual é a luminosidade agora?”. Depois grave “Ative o Modo Dormir” e confira o estado no painel. Prefira uma solicitação por áudio. O bot aceita arquivos de até 5 MiB e mantém o áudio em memória durante o processamento.
 
-Para testar a transcrição com respostas em texto antes de cadastrar a ElevenLabs, defina `WHATSAPP_VOICE_ENABLED=true` no `.env` da Unidade III e recrie o serviço. O padrão é `eleven_v4`, com indicação de sotaque brasileiro e idioma português. Para leituras de sensores, o bot monta uma frase com a unidade por extenso. Para trocar o timbre, configure `ELEVENLABS_VOICE_ID` com uma voz disponível para sua conta. Consulte os contratos e as cotas nas documentações. [Groq](https://console.groq.com/docs/speech-to-text) · [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) · [Uazapi](https://www.postman.com/augustofcs/uazapi-v2/request/enerb9a/enviar-media)
+Para testar a transcrição com respostas em texto antes de cadastrar a ElevenLabs, defina `WHATSAPP_VOICE_ENABLED=true` no `.env` da Unidade III e recrie o serviço. O padrão é `eleven_v4_turbo`, com indicação de sotaque brasileiro e idioma português. Para leituras de sensores, o bot monta uma frase com a unidade por extenso. Para trocar o timbre, configure `ELEVENLABS_VOICE_ID` com uma voz disponível para sua conta. Consulte os contratos e as cotas nas documentações. [Groq](https://console.groq.com/docs/speech-to-text) · [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) · [Uazapi](https://www.postman.com/augustofcs/uazapi-v2/request/enerb9a/enviar-media)
 
 ## Controlar dispositivos e demonstrar o Modo Dormir
 

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string] $WebhookUrl)
+param([Parameter(Mandatory)][string] $WebhookUrl, [switch] $RenovarTunelTemporario)
 
 $ErrorActionPreference = 'Stop'
 if ($WebhookUrl -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]+)?/webhook/uazapi$') {
@@ -22,7 +22,7 @@ if ($installed.Count) {
     Write-Host 'A Uazapi já está configurada para esse webhook.'
     return
 }
-$body = @{
+$settings = @{
     action = 'add'
     enabled = $true
     url = $WebhookUrl
@@ -30,7 +30,24 @@ $body = @{
     excludeMessages = @('wasSentByApi','fromMeYes','isGroupYes')
     addUrlEvents = $false
     addUrlTypesMessages = $false
-} | ConvertTo-Json -Compress
+}
+if ($RenovarTunelTemporario) {
+    if ($WebhookUrl -notmatch '^https://[a-z0-9-]+\.trycloudflare\.com/webhook/uazapi$') {
+        throw 'A renovação automática só é válida para o túnel temporário da Cloudflare.'
+    }
+    $previous = @($hooks | Where-Object {
+        $_.url -match '^https://[a-z0-9-]+\.trycloudflare\.com/webhook/uazapi$' -and
+        @($_.events).Count -eq 1 -and 'messages' -in $_.events
+    })
+    if ($previous.Count -gt 1 -or ($previous.Count -eq 1 -and !$previous[0].id)) {
+        throw 'Há mais de um webhook temporário ou falta o ID. Confira os destinos antes de substituir.'
+    }
+    if ($previous.Count -eq 1) {
+        $settings.action = 'update'
+        $settings.id = $previous[0].id
+    }
+}
+$body = $settings | ConvertTo-Json -Compress
 $request = @{
     Uri = "$baseUrl/webhook"; Method = 'Post'; Headers = $headers; Body = $body
     ContentType = 'application/json'; TimeoutSec = 25; MaximumRedirection = 0
