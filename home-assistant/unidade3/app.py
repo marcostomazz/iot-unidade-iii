@@ -323,17 +323,19 @@ def parse_event(payload, *, webhook=False):
         return 204, None
     direct = re.fullmatch(r"([1-9][0-9]{7,14})(?:@s\.whatsapp\.net)?", sender)
     number = direct[1] if direct else None
-    if not number and re.fullmatch(r"[0-9]+@lid", sender):
+    if not number and (lid := re.fullmatch(r"([0-9]+)(?::[0-9]+)?@lid", sender)):
         # Uazapi pode incluir o JID telefônico alternativo em eventos com LID.
         alternate = message.get("sender_pn", "")
         if isinstance(alternate, str):
             direct = re.fullmatch(r"([1-9][0-9]{7,14})(?:@s\.whatsapp\.net)?", alternate)
-        number = direct[1] if direct else LID_ALIASES.get(sender)
+        number = direct[1] if direct else LID_ALIASES.get(f"{lid[1]}@lid")
         if number is None and webhook:
             # Use o chat confirmado pela API apenas em eventos privados e recentes.
             chatid = message.get("chatid")
             timestamp = message.get("messageTimestamp")
             message_id = message.get("messageid")
+            if type(timestamp) is int and 0 < timestamp < 10_000_000_000:
+                timestamp *= 1_000
             if (isinstance(chatid, str) and type(timestamp) is int
                     and -5_000 <= time.time() * 1_000 - timestamp <= 120_000
                     and isinstance(message_id, str) and 0 < len(message_id) <= 256):
@@ -513,11 +515,12 @@ class Webhook(BaseHTTPRequestHandler):
                 kind = kind if isinstance(kind, str) and re.fullmatch(r"[A-Za-z]{1,40}", kind) else "-"
                 sender = message.get("sender")
                 chatid = message.get("chatid")
-                LOG.info("Webhook incompleto: tipo=%s remetente_lid=%s conversa_autorizada=%s origem=%s grupo=%s conteúdo=%s",
+                timestamp = message.get("messageTimestamp")
+                age = round(time.time() - timestamp / (1_000 if timestamp >= 10_000_000_000 else 1)) if type(timestamp) is int else None
+                LOG.info("Webhook incompleto: tipo=%s remetente_lid=%s conversa_autorizada=%s idade_s=%s id_whatsapp=%s via_api=%s",
                          kind, isinstance(sender, str) and sender.endswith("@lid"),
                          isinstance(chatid, str) and chatid in AUTHORIZED_CHAT_JIDS,
-                         type(message.get("fromMe")).__name__, type(message.get("isGroup")).__name__,
-                         type(message.get("content")).__name__)
+                         age, bool(message.get("messageid")), type(message.get("wasSentByApi")).__name__)
                 if LIVE:
                     INBOX_WAKE.set()
                 else:

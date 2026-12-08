@@ -54,6 +54,8 @@ def test_webhook_and_agent():
         message = {**payload["message"], "sender": "123456789@lid"}
         require(app.parse_event({**payload, "message": message})[1]["number"] == number,
                 "LID confirmado corresponde ao número autorizado")
+        require(app.parse_event({**payload, "message": {**message, "sender": "123456789:2@lid"}})[0] == 202,
+                "LID com identificador de dispositivo mantém o vínculo autorizado")
         require(app.parse_event({**payload, "message": {**message, "sender": "987654321@lid"}})[0] == 204,
                 "LID desconhecido deve ser ignorado")
         now = int(time.time() * 1_000)
@@ -63,6 +65,8 @@ def test_webhook_and_agent():
         with patch.object(app, "AUTHORIZED_CHAT_JIDS", {known_chat: number}):
             require(app.parse_event({**payload, "message": early}, webhook=True)[1]["id"] == "wa-id",
                     "Webhook recente em conversa privada confirmada pela Uazapi")
+            require(app.parse_event({**payload, "message": {**early, "messageTimestamp": now // 1000}},
+                                    webhook=True)[0] == 202, "Webhook com horário em segundos")
             require(app.parse_event({**payload, "message": {**early, "sender": "5511888888888@s.whatsapp.net"}},
                                     webhook=True)[0] == 204, "Chat conhecido não autoriza telefone diferente")
             require(app.parse_event({**payload, "message": {**early, "isGroup": True}}, webhook=True)[0] == 204,
