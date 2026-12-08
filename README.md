@@ -44,6 +44,6 @@ O recurso de voz recebe áudios pelo WhatsApp, transcreve com Whisper na Groq e 
 
 - **Validado.** Os dados climáticos simulados chegaram ao painel. O alerta obrigatório de 30 °C e respostas do bot foram entregues pelo WhatsApp. O Galaxy A53 forneceu luminosidade real. A Groq consultou o histórico de umidade.
 - **Luminosidade.** O limite ajustável e a lógica do alerta estão implementados. A apresentação registra separadamente a medição real e o teste de campo do alerta.
-- **Arandelas.** O atuador simulado está disponível. O modo físico NEO Avant depende do pareamento, da seleção da entidade no HA e do teste de retorno de estado. O guia descreve essa etapa.
+- **Interruptor físico.** O Home Assistant importou os quatro canais do NEO Avant INT NEO 4 pela integração Tuya. O teste pelo WhatsApp acionou a arandela no canal 1. O painel e o bot também oferecem comandos para as quatro luzes juntas. [Passo a passo da integração](home-assistant/unidade3/README.md#ligar-os-aparelhos-reais)
 
 O Galaxy A53 usa o aplicativo oficial Home Assistant Companion. O vínculo do aparelho e as credenciais de cada instalação são configurados localmente. Os arquivos `.env`, `.env.groq` e `.env.elevenlabs` ficam fora do Git. O uso de ferramentas de IA no desenvolvimento e na preparação do material está descrito no guia e na apresentação.
