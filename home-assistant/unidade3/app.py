@@ -328,7 +328,10 @@ def parse_event(payload, *, webhook=False):
         alternate = message.get("sender_pn", "")
         if isinstance(alternate, str):
             direct = re.fullmatch(r"([1-9][0-9]{7,14})(?:@s\.whatsapp\.net)?", alternate)
-        number = direct[1] if direct else LID_ALIASES.get(f"{lid[1]}@lid")
+        sender_lid = f"{lid[1]}@lid"
+        alternate_number = direct[1] if direct else None
+        known_number = LID_ALIASES.get(sender_lid)
+        number = alternate_number if alternate_number in ALLOWED else known_number
         if number is None and webhook:
             # Use o chat confirmado pela API apenas em eventos privados e recentes.
             chatid = message.get("chatid")
@@ -339,7 +342,11 @@ def parse_event(payload, *, webhook=False):
             if (isinstance(chatid, str) and type(timestamp) is int
                     and -5_000 <= time.time() * 1_000 - timestamp <= 120_000
                     and isinstance(message_id, str) and 0 < len(message_id) <= 256):
-                number = AUTHORIZED_CHAT_JIDS.get(chatid)
+                chat_number = AUTHORIZED_CHAT_JIDS.get(chatid)
+                # Se o telefone alternativo divergir, exija que o LID do remetente
+                # também tenha sido confirmado pela API como parte do mesmo chat.
+                if alternate_number is None or AUTHORIZED_CHAT_JIDS.get(sender_lid) == chat_number:
+                    number = chat_number
     text = message.get("text")
     message_id = message.get("messageid") or message.get("id")
     if number not in ALLOWED or not isinstance(message_id, str) or not 0 < len(message_id) <= 256:

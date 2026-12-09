@@ -54,6 +54,10 @@ def test_webhook_and_agent():
         message = {**payload["message"], "sender": "123456789@lid"}
         require(app.parse_event({**payload, "message": message})[1]["number"] == number,
                 "LID confirmado corresponde ao número autorizado")
+        misleading_phone = "5511888888888@s.whatsapp.net"
+        require(app.parse_event({**payload, "message": {**message, "sender_pn": misleading_phone}},
+                                webhook=True)[1]["number"] == number,
+                "Telefone alternativo divergente não invalida um LID já confirmado")
         require(app.parse_event({**payload, "message": {**message, "sender": "123456789:2@lid"}})[0] == 202,
                 "LID com identificador de dispositivo mantém o vínculo autorizado")
         require(app.parse_event({**payload, "message": {**message, "sender": "987654321@lid"}})[0] == 204,
@@ -73,6 +77,8 @@ def test_webhook_and_agent():
                     "Chat conhecido não autoriza mensagens de grupo")
             require(app.parse_event({**payload, "message": {**early, "messageTimestamp": now - 180_000}},
                                     webhook=True)[0] == 204, "Webhook antigo não usa a autorização por chat")
+            require(app.parse_event({**payload, "message": {**early, "sender_pn": misleading_phone}},
+                                    webhook=True)[0] == 204, "LID desconhecido com telefone divergente é ignorado")
         recent = {**message, "messageTimestamp": now}
         with patch.object(app, "http_json", return_value={"messages": [
             {**recent, "id": "outbound", "fromMe": True},
