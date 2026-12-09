@@ -645,7 +645,8 @@ def request_control(number, device, action, minutes=MAX_MINUTES):
     if (number not in ALLOWED or not isinstance(device, str) or device not in (*DEVICES, LIGHT_GROUP)
             or action not in {"ligar", "desligar"}):
         return {"erro": "Dispositivo ou ação fora da lista autorizada."}
-    if type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
+    continuous = device == LIGHT_GROUP and PHYSICAL and action == "ligar" and type(minutes) is int and minutes == 0
+    if not continuous and (type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES):
         return {"erro": f"Use um tempo de 1 a {MAX_MINUTES} minutos."}
     if device == LIGHT_GROUP and not PHYSICAL:
         return {"erro": "O controle das quatro luzes físicas está desativado."}
@@ -653,6 +654,9 @@ def request_control(number, device, action, minutes=MAX_MINUTES):
         PENDING[number] = (time.monotonic() + 60, device, action, minutes)
         target = {"arandelas": "as arandelas físicas", LIGHT_GROUP: "as quatro luzes físicas da área",
                   "bomba": "a bomba d’água simulada"}[device]
+        if continuous:
+            return {"confirmacao": "Confirma manter as quatro luzes físicas acesas até você desligar? "
+                                   "Responda SIM em até 60 segundos."}
         return {"confirmacao": f"Confirma {action} {target}? Responda SIM em até 60 segundos."}
     if action == "desligar" and device == "bomba" and PENDING.get(number, (None, None))[1] == "bomba":
         PENDING.pop(number, None)
@@ -755,6 +759,8 @@ def format_result(result):
     if "confirmacao" in result:
         return result["confirmacao"]
     if "grupo_ligado" in result:
+        if result["grupo_ligado"] and result["minutos"] == 0:
+            return "As quatro luzes da área estão ligadas e ficam acesas até você desligar."
         return (f"As quatro luzes da área estão ligadas por até {result['minutos']} minutos."
                 if result["grupo_ligado"] else "As quatro luzes da área estão desligadas.")
     if "estado" in result:
@@ -796,6 +802,14 @@ def handle_command(number, text, *, spoken=False):
     if command == "não":
         PENDING.pop(number, None)
         return "Pedido cancelado."
+    keep_lights = re.fullmatch(
+        r"(?:por favor,?\s+)?(?:(?:pode|poderia)\s+)?"
+        r"(?:/manter luzes|(?:mantenha|manter|deixe|deixa|deixar)\s+(?:todas\s+)?as luzes\s+(?:acesas|ligadas)"
+        r"|/?(?:ligar|ligue|acenda)\s+(?:tudo|todas as luzes)\s+sem temporizador)"
+        r"(?:,?\s+por favor)?[.!?]*", command,
+    )
+    if keep_lights:
+        return format_result(request_control(number, LIGHT_GROUP, "ligar", 0))
     group_action = re.fullmatch(r"/?(ligar|desligar)\s+(?:tudo|todas as luzes)[.!]?", command)
     if group_action:
         return format_result(request_control(number, LIGHT_GROUP, group_action[1]))

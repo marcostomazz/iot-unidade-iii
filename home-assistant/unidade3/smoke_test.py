@@ -129,6 +129,16 @@ def test_webhook_and_agent():
             require("quatro luzes da área estão desligadas" in app.handle_command(number, "SIM"),
                     "Grupo confirma o estado das quatro luzes")
             confirm.assert_called_once_with(app.PHYS_COMMAND, {"acao": "OFF", "minutos": 5, "grupo": True})
+        with patch.object(app, "PHYSICAL", True), patch.object(
+            app, "request_mqtt_confirmation", return_value="on",
+        ) as confirm:
+            require("até você desligar" in app.handle_command(number, "mantenha todas as luzes acesas", spoken=True),
+                    "Iluminação contínua exige confirmação")
+            confirm.assert_not_called()
+            require("ficam acesas até você desligar" in app.handle_command(number, "SIM"),
+                    "Confirmação descreve a iluminação contínua")
+            confirm.assert_called_once_with(app.PHYS_COMMAND, {"acao": "ON", "minutos": 0, "grupo": True})
+            require("erro" in app.request_control(number, "bomba", "ligar", 0), "Bomba mantém o limite")
         with patch.object(app, "PHYSICAL", False), patch.object(
             app, "request_mqtt_confirmation", side_effect=["on", "on", "on", "off"],
         ) as confirm:

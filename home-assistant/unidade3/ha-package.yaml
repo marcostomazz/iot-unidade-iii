@@ -314,14 +314,17 @@ automation:
         state: "on"
       - condition: template
         value_template: >
-          {{ trigger.payload_json.acao in ['ON', 'OFF']
-             and 1 <= trigger.payload_json.minutos | int(0) <= 5 }}
+          {% set pedido = trigger.payload_json %}
+          {{ pedido.acao in ['ON', 'OFF'] and
+             (1 <= pedido.minutos | int(-1) <= 5 or
+              (pedido.acao == 'ON' and pedido.grupo | default(false) == true and pedido.minutos is sameas 0)) }}
     variables:
       grupo: "{{ trigger.payload_json.grupo | default(false) == true }}"
       arandela: "{{ states('input_text.unidade3_entidade_arandelas') }}"
       leds: "{{ states('input_text.unidade3_entidades_leds').split(',') | map('trim') | list }}"
       entidades: "{{ [arandela] + leds if grupo else [arandela] }}"
       temporizadores: "{{ ['timer.unidade3_arandelas', 'timer.unidade3_leds_area'] if grupo else ['timer.unidade3_arandelas'] }}"
+      continuo: "{{ grupo and trigger.payload_json.acao == 'ON' and trigger.payload_json.minutos == 0 }}"
       solicitado: "{{ 'on' if trigger.payload_json.acao == 'ON' else 'off' }}"
     actions:
       - condition: template
@@ -329,13 +332,19 @@ automation:
           {{ entidades | unique | list | length == (4 if grupo else 1) and
              entidades | reject('match', '^(switch|light)[.][a-z0-9_]+$') | list | length == 0 and
              (solicitado == 'off' or expand(entidades) | selectattr('state', 'in', ['on', 'off']) | list | length == entidades | length) }}
-      - if: "{{ solicitado == 'on' }}"
+      - if: "{{ continuo }}"
         then:
-          - action: timer.start
+          - action: timer.cancel
             target:
               entity_id: "{{ temporizadores }}"
-            data:
-              duration: "{{ '00:%02d:00' | format(trigger.payload_json.minutos | int) }}"
+        else:
+          - if: "{{ solicitado == 'on' }}"
+            then:
+              - action: timer.start
+                target:
+                  entity_id: "{{ temporizadores }}"
+                data:
+                  duration: "{{ '00:%02d:00' | format(trigger.payload_json.minutos | int) }}"
       - action: "{{ 'homeassistant.turn_on' if solicitado == 'on' else 'homeassistant.turn_off' }}"
         target:
           entity_id: "{{ entidades }}"
